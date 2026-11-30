@@ -155,30 +155,23 @@ it('任务进行中，过期的已登录行不降成“还没查过”，过期�
   expect(screen.getAllByText('还没查过')).toHaveLength(2)
 })
 
-it('点了“去登录”后自动复查，直到该平台显示已登录就停下（v54 图1）', async () => {
-  vi.useFakeTimers()
-  try {
-    const onRefresh = vi.fn()
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ ok: true, target_id: 't', browser_started: true, reused_tab: false, message: '已在工作浏览器打开。' })),
-    ))
-    const { rerender } = render(<PlatformStatusCard platformLogin={login} onRefresh={onRefresh} />)
-    fireEvent.click(screen.getByRole('button', { name: '重新登录智联招聘' }))
-    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    expect(screen.getByText(/登录完成后会自动再查一次状态。/)).toBeTruthy()
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
-    expect(onRefresh).toHaveBeenCalledTimes(1)
-    // 还没登上：再过 6 秒还会再查一次。
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
-    expect(onRefresh).toHaveBeenCalledTimes(2)
-    // 巡检发现智联已登录：复查停下，不再调 onRefresh。
-    rerender(<PlatformStatusCard platformLogin={{
-      ...login,
-      zhilian: { status: 'logged_in' as const, checked_at: freshAt(), detail: '已发现智联搜索页，未发现登录墙' },
-    }} onRefresh={onRefresh} />)
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
-    expect(onRefresh).toHaveBeenCalledTimes(2)
-  } finally {
-    vi.useRealTimers()
-  }
+it('点了“去登录”成功后启动登录守望，带上后端复核过的标签页 id（v55 图1）', async () => {
+  const onLoginOpened = vi.fn()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+    new Response(JSON.stringify({ ok: true, target_id: 't-9', browser_started: true, reused_tab: false, message: '已在工作浏览器打开。' })),
+  ))
+  render(<PlatformStatusCard platformLogin={login} onLoginOpened={onLoginOpened} />)
+  fireEvent.click(screen.getByRole('button', { name: '重新登录智联招聘' }))
+  await waitFor(() => expect(onLoginOpened).toHaveBeenCalledWith('zhilian', 't-9'))
+})
+
+it('守望中等登录、丢页、等满时各显示一句话，不悄悄停下（v55 图1）', () => {
+  const base = { platform: 'boss' as const, targetId: 't-9', startedAt: Date.now(), until: Date.now() + 600_000 }
+  const { rerender } = render(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'waiting' }} />)
+  expect(screen.getByText(/正在等你在浏览器里登录BOSS 直聘/)).toBeTruthy()
+  rerender(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'tab_gone' }} />)
+  expect(screen.getByText(/登录页不在工作浏览器里了/)).toBeTruthy()
+  expect(screen.getByText('登录页不在工作浏览器里，点下面“去登录”重新打开。')).toBeTruthy()
+  rerender(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'expired' }} />)
+  expect(screen.getByText(/等了 10 分钟还没登上/)).toBeTruthy()
 })

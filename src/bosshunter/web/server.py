@@ -2823,6 +2823,10 @@ def api_browser_open():
 			"target_id": result["target_id"],
 			"browser_started": bool(result.get("browser_started")),
 			"reused_tab": bool(result.get("reused_tab")),
+			# v55：打开的标签页已在检测同一路的 targets 里复核到才为
+			# True；False 时上面已按失败返回（target_id 为空），这里
+			# 只是把值透传给前端，前端据此决定要不要启动登录守望。
+			"verified": bool(result.get("verified")),
 			# v28：去登录落点校验——代理实际连的 Chrome 端口与期望端口
 			# 不一致时前端追加提示（页面可能开在了个人浏览器窗口）。
 			"port_mismatch": bool(result.get("port_mismatch")),

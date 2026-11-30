@@ -1,6 +1,7 @@
 import { useCallback, useState, useEffect, useRef } from 'react'
 import { fetchWithRetry, isAbortError, isServiceNotReadyError, readJsonWithTimeout } from '@/lib/api'
-import { derivePlatformLoginStates, mergePlatformLoginStates } from '@/lib/platformLogin'
+import { derivePlatformLoginStates, evaluateLoginWatch, LOGIN_WATCH_MS, mergePlatformLoginStates, type LoginWatch } from '@/lib/platformLogin'
+import type { PlatformId } from '@/lib/platforms'
 
 interface FunnelData {
   [key: string]: number
@@ -277,6 +278,11 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
   const [platformLoginRefreshError, setPlatformLoginRefreshError] = useState('')
   const loginRefreshRef = useRef<AbortController | null>(null)
   const platformLoginOverrideRef = useRef<Partial<Record<string, PlatformLoginInfo>> | null>(null)
+  /** 登录守望（v55 图1）：点了任意一个“去登录”之后自动复查的状态。
+   * 以前只在状态卡片里、只守 90 秒，引导区那个按钮点了等于没守；
+   * 现在放到 hook 里共享，两个按钮都走它，上限 10 分钟。 */
+  const [loginWatch, setLoginWatch] = useState<LoginWatch | null>(null)
+  const refreshPlatformLoginRef = useRef<(() => Promise<unknown>) | null>(null)
   const greetingRevisionRef = useRef(0)
   const firstLoadRef = useRef(true)
   /** 最近一次“没连上”报错是几点置上的（v36）：只有比它更新的检测
@@ -461,6 +467,58 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     }
   }, [applyPlatformLoginStates])
 
+  /** 点了“去登录”且后端复核到标签页后启动守望：10 分钟内每 6 秒
+   * 再查一次，直到该平台显示已登录。targetId 是后端复核过的那个
+   * 标签页——复查时拿它在诊断的 targets 里对一下，页不在了就明说
+   * “登录页不在工作浏览器里”，而不是悄悄停下。 */
+  const startLoginWatch = useCallback((platform: PlatformId, targetId?: string | null) => {
+    setLoginWatch({
+      platform,
+      targetId: targetId ?? null,
+      startedAt: Date.now(),
+      until: Date.now() + LOGIN_WATCH_MS,
+      phase: 'waiting',
+    })
+  }, [])
+
+  // 守望轮询：refreshPlatformLogin 放在 ref 里，父级每次渲染传的新
+  // 箭头函数不会让定时器每轮都被重置、永远等不到 6 秒（v54 同款坑）。
+  refreshPlatformLoginRef.current = refreshPlatformLogin
+  useEffect(() => {
+    if (!loginWatch) return
+    const info = workbench.platform_login?.[loginWatch.platform]
+    const step = evaluateLoginWatch(loginWatch, Date.now(), info, null)
+    if (step === 'stop') {
+      setLoginWatch(null)
+      return
+    }
+    if (step === 'expired') {
+      setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
+      return
+    }
+    if (loginWatch.phase !== 'waiting') return
+    const timer = window.setInterval(() => {
+      void (async () => {
+        if (Date.now() > loginWatch.until) {
+          setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
+          return
+        }
+        const data = await refreshPlatformLoginRef.current?.()
+        const diagnostics = (data as { diagnostics?: { targets?: unknown } } | null)?.diagnostics
+        const current = workbench.platform_login?.[loginWatch.platform]
+        const next = evaluateLoginWatch(loginWatch, Date.now(), current, diagnostics?.targets)
+        if (next === 'stop') {
+          setLoginWatch(null)
+        } else if (next === 'tab_gone') {
+          setLoginWatch(previous => (previous ? { ...previous, phase: 'tab_gone' } : previous))
+        } else if (next === 'expired') {
+          setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
+        }
+      })()
+    }, 6000)
+    return () => window.clearInterval(timer)
+  }, [loginWatch, workbench.platform_login])
+
   const updateJobStatus = useCallback(async (jobId: string, status: string) => {
     const res = await fetch('/api/jobs/status', {
       method: 'POST',
@@ -598,6 +656,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     platformLoginRefreshing,
     platformLoginRefreshedAt,
     platformLoginRefreshError,
+    loginWatch,
+    startLoginWatch,
     updateGreetingJob,
     updateJobStatus,
     startTask,

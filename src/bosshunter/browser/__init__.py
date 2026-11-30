@@ -162,6 +162,26 @@ def _chrome_port_check() -> dict[str, Any]:
         return {"port_mismatch": False, "chrome_port": None}
 
 
+def _verify_tab_visible(target_id: str, attempts: int = 3, delay: float = 0.3) -> bool:
+    """Confirm the tab shows up in the runtime's fresh target list.
+
+    v55 图1：去登录以前只凭 Target.createTarget 的返回值就报成功——
+    代理一旦连的是另一个 Chrome 实例（浏览器重启、端口被别的实例
+    占了），标签页落在别的浏览器里，检测这边永远看不到，用户登上
+    了程序还说“还没查过”。打开后立刻用检测同一路的 targets 列表
+    复核一次，3 次都看不到才算没落到工作浏览器。
+    """
+    for _ in range(attempts):
+        try:
+            targets = get_page_targets()
+        except Exception:
+            targets = []
+        if any(str(target.get("targetId") or "") == target_id for target in targets if isinstance(target, dict)):
+            return True
+        time.sleep(delay)
+    return False
+
+
 def open_platform_tab(url: str) -> dict[str, Any]:
     """Open a platform page in the work browser, reusing its tab if open.
 
@@ -173,6 +193,9 @@ def open_platform_tab(url: str) -> dict[str, Any]:
     只在“去登录”用：采集/投递的 new_tab 语义不变（永远新开）。
     成功返回里带 port_mismatch / chrome_port（见 _chrome_port_check）：
     代理实际连的 Chrome 端口与期望端口不一致时前端可据此提醒用户。
+    v55：成功还要带 verified=True——新开/复用的标签页必须在检测
+    同一路的 targets 列表里复核到，否则这次打开不算成功（标签页
+    落在了别的浏览器里），前端不启动登录守望、直接报原因。
     失败时仍只报“浏览器没连上…”，不加回退。
     """
     was_up = runtime_targets() is not None
@@ -196,10 +219,20 @@ def open_platform_tab(url: str) -> dict[str, Any]:
         if _normalize_url(target_url) != _normalize_url(url):
             navigate(target_id, url)
         activate_tab(target_id)
+        if not _verify_tab_visible(target_id):
+            return {
+                "target_id": None,
+                "browser_started": not was_up,
+                "reused_tab": True,
+                "verified": False,
+                "message": "登录页没开在工作浏览器里：在浏览器里没看到这个标签页，再点一次试试。",
+                **_chrome_port_check(),
+            }
         return {
             "target_id": target_id,
             "browser_started": not was_up,
             "reused_tab": True,
+            "verified": True,
             "message": "已经打开了，直接切过去了。",
             **_chrome_port_check(),
         }
@@ -211,12 +244,23 @@ def open_platform_tab(url: str) -> dict[str, Any]:
             "target_id": None,
             "browser_started": not was_up,
             "reused_tab": False,
+            "verified": False,
             "message": "浏览器没连上：工作浏览器没启动起来，再点一次试试。",
+        }
+    if not _verify_tab_visible(target_id):
+        return {
+            "target_id": None,
+            "browser_started": not was_up,
+            "reused_tab": False,
+            "verified": False,
+            "message": "登录页没开在工作浏览器里：在浏览器里没看到这个标签页，再点一次试试。",
+            **_chrome_port_check(),
         }
     return {
         "target_id": target_id,
         "browser_started": not was_up,
         "reused_tab": False,
+        "verified": True,
         "message": "已在工作浏览器打开。",
         **_chrome_port_check(),
     }

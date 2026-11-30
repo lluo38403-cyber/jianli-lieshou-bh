@@ -254,8 +254,20 @@ class OpenPlatformTabTests(unittest.TestCase):
         import bosshunter.browser as browser
 
         ensure_runtime.return_value = True
-        client_cls.return_value.targets.return_value = targets
-        client_cls.return_value.new_tab.return_value = "t-new"
+        # v55：targets() 按真实代理走——new_tab 建出来的标签页随后
+        # 就出现在列表里，复核步骤才能通过；只给固定 return_value
+        # 会让复核永远看不到新标签页，测试就测不到真行为。
+        state = {"targets": list(targets)}
+
+        def _targets():
+            return list(state["targets"])
+
+        def _new_tab(url, background=True):
+            state["targets"].append({"targetId": "t-new", "url": url})
+            return "t-new"
+
+        client_cls.return_value.targets.side_effect = _targets
+        client_cls.return_value.new_tab.side_effect = _new_tab
         client_cls.return_value.navigate.return_value = True
         client_cls.return_value.activate.return_value = True
         return browser
@@ -388,6 +400,56 @@ class OpenPlatformTabTests(unittest.TestCase):
         self.assertEqual(result["target_id"], "t-new")
         self.assertTrue(result["port_mismatch"])
         self.assertEqual(result["chrome_port"], 9229)
+
+    @patch("bosshunter.browser.RuntimeClient")
+    @patch("bosshunter.browser.ensure_runtime")
+    @patch("bosshunter.browser.runtime_targets")
+    def test_new_tab_is_verified_against_fresh_targets(self, runtime_targets, ensure_runtime, client_cls):
+        # v55 图1：新开的标签页必须在复核的 targets 列表里出现才算成功。
+        runtime_targets.return_value = [{"targetId": "x", "url": "https://example.com"}]
+        browser = self._setup(ensure_runtime, client_cls, targets=[])
+
+        result = browser.open_platform_tab(self._BOSS_LOGIN)
+
+        self.assertEqual(result["target_id"], "t-new")
+        self.assertTrue(result["verified"])
+
+    @patch("bosshunter.browser.RuntimeClient")
+    @patch("bosshunter.browser.ensure_runtime")
+    @patch("bosshunter.browser.runtime_targets")
+    def test_open_fails_when_new_tab_is_not_visible_to_diagnostics(self, runtime_targets, ensure_runtime, client_cls):
+        # v55 图1：标签页建出来了、但复核的 targets 列表里 3 次都看不
+        # 到（落在了检测连不上的另一个浏览器里），这次打开不算成功，
+        # 前端不启动登录守望、直接报原因。
+        import bosshunter.browser as browser
+
+        runtime_targets.return_value = [{"targetId": "x", "url": "https://example.com"}]
+        ensure_runtime.return_value = True
+        client_cls.return_value.targets.return_value = []
+        client_cls.return_value.new_tab.return_value = "t-new"
+
+        result = browser.open_platform_tab(self._BOSS_LOGIN)
+
+        client_cls.return_value.new_tab.assert_called_once_with(self._BOSS_LOGIN, background=False)
+        self.assertIsNone(result["target_id"])
+        self.assertFalse(result["verified"])
+        self.assertIn("没开在工作浏览器里", result["message"])
+
+    @patch("bosshunter.browser.RuntimeClient")
+    @patch("bosshunter.browser.ensure_runtime")
+    @patch("bosshunter.browser.runtime_targets")
+    def test_reused_tab_is_verified_too(self, runtime_targets, ensure_runtime, client_cls):
+        # v55 图1：复用已打开的标签页也要复核——它可能在两次调用之间被关了。
+        runtime_targets.return_value = [{"targetId": "t-9", "url": self._BOSS_LOGIN}]
+        browser = self._setup(ensure_runtime, client_cls, targets=[
+            {"targetId": "t-9", "url": self._BOSS_LOGIN},
+        ])
+
+        result = browser.open_platform_tab(self._BOSS_LOGIN)
+
+        self.assertEqual(result["target_id"], "t-9")
+        self.assertTrue(result["reused_tab"])
+        self.assertTrue(result["verified"])
 
     @patch("bosshunter.browser.RuntimeClient")
     @patch("bosshunter.browser.ensure_runtime")

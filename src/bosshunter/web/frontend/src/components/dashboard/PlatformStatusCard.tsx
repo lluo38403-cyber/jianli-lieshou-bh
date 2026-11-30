@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { PLATFORM_IDS, PLATFORM_LABELS, openPlatformLogin, portMismatchNote, type PlatformId } from '@/lib/platforms'
 import { getPlatformLoginStatusLabel } from '@/lib/status'
-import { getEffectiveLoginStatus, isPlatformLoginStale, type EffectiveLoginStatus } from '@/lib/platformLogin'
+import { getEffectiveLoginStatus, isPlatformLoginStale, type EffectiveLoginStatus, type LoginWatch } from '@/lib/platformLogin'
 import type { PlatformLoginInfo } from '@/hooks/useDashboard'
 import { cn } from '@/lib/utils'
 
@@ -13,7 +13,7 @@ const EFFECTIVE_LABELS: Record<EffectiveLoginStatus, string> = {
   checking: '正在确认',
 }
 
-export function PlatformStatusCard({ platformLogin, browserName = '浏览器', onRefresh, refreshing = false, refreshedAt = null, refreshError = null, checking = false, taskActive = false }: {
+export function PlatformStatusCard({ platformLogin, browserName = '浏览器', onRefresh, refreshing = false, refreshedAt = null, refreshError = null, checking = false, taskActive = false, loginWatch = null, onLoginOpened }: {
   platformLogin?: Partial<Record<string, PlatformLoginInfo>> | null
   browserName?: string
   /** 只刷新各平台登录状态（不整页重载）；没传时按钮置灰。 */
@@ -29,6 +29,11 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
   checking?: boolean
   /** 有任务在跑：巡检停了，已登录的行过期也不降成“不知道”（v54 图1）。 */
   taskActive?: boolean
+  /** 登录守望（v55 图1）：点了“去登录”之后自动复查的状态，由
+   * useDashboard 持有、两个登录按钮共享；终态一直显示到登上或下次点登录。 */
+  loginWatch?: LoginWatch | null
+  /** 登录页打开成功后启动守望（带后端复核过的标签页 id）。 */
+  onLoginOpened?: (platform: PlatformId, targetId?: string | null) => void
 }) {
   // v27：登录按钮点一次就给明确反馈（正在打开 / 已打开 / 已切到打开的
   // 标签页 / 失败原因）。以前后端没接通会回退到 window.open，登录页
@@ -57,35 +62,9 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
     }
   }, [platformLogin, loginFeedback])
 
-  // v54 图1：点了“去登录”之后自动复查——用户在浏览器里登上了，
-  // 卡片要自己变过来，不用再手动点“刷新”。打开成功后每 6 秒调一次
-  // onRefresh（就是手动刷新那一路，后端同时写库），直到该平台显示
-  // 已登录、或 90 秒没登上就停下（不无限刷）。onRefresh 放在 ref 里：
-  // 父级每次渲染都会传一个新的箭头函数，写进依赖会让定时器每轮都
-  // 被重置、永远等不到 6 秒。
-  const [loginWatch, setLoginWatch] = useState<{ platform: PlatformId; until: number } | null>(null)
-  const onRefreshRef = useRef(onRefresh)
-  onRefreshRef.current = onRefresh
-  useEffect(() => {
-    if (!loginWatch) return
-    const info = platformLogin?.[loginWatch.platform]
-    if (info && getEffectiveLoginStatus(info, Date.now(), false, taskActive) === 'logged_in') {
-      setLoginWatch(null)
-      return
-    }
-    if (Date.now() > loginWatch.until) {
-      setLoginWatch(null)
-      return
-    }
-    const timer = window.setInterval(() => {
-      if (Date.now() > loginWatch.until) {
-        setLoginWatch(null)
-        return
-      }
-      onRefreshRef.current?.()
-    }, 6000)
-    return () => window.clearInterval(timer)
-  }, [loginWatch, platformLogin, taskActive])
+  // v55 图1：守望状态由 useDashboard 持有（两个登录按钮共享），这里
+  // 只负责展示——waiting/tab_gone/expired 都常驻显示，直到登上或
+  // 下次点登录；以前本地 90 秒一到就悄悄停下，卡片永远停在“还没查过”。
 
   const nowMs = Date.now()
   const tiles = PLATFORM_IDS.map(platform => {
@@ -124,11 +103,21 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
         ok: result.ok,
         at: Date.now(),
       })
-      if (result.ok) setLoginWatch({ platform, until: Date.now() + 90_000 })
+      if (result.ok) onLoginOpened?.(platform, result.targetId ?? null)
     } finally {
       setLoginBusy(null)
     }
   }
+
+  /** 守望的常驻提示（v55 图1）：等登上、页丢了、等满 10 分钟三种
+   * 状态都明说，不悄悄停下。 */
+  const watchMessage = loginWatch
+    ? loginWatch.phase === 'tab_gone'
+      ? `登录页不在工作浏览器里了（可能关掉了，或者开在了你自己的浏览器窗口）。点“去${PLATFORM_LABELS[loginWatch.platform]}登录”重新打开。`
+      : loginWatch.phase === 'expired'
+        ? `等了 10 分钟还没登上。在浏览器里登好后，点右上角“刷新”查一次。`
+        : `正在等你在浏览器里登录${PLATFORM_LABELS[loginWatch.platform]}…登好后这里会自动变已登录，不用点刷新。`
+    : null
 
   return (
     <section aria-label="各平台登录状态" className="animate-fade-up rounded-2xl border border-card-border bg-card p-3">
@@ -169,12 +158,22 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
           {loginFeedback.message}
         </p>
       )}
+      {watchMessage && (
+        <p role="status" className="mt-1 text-[11px] leading-4 text-primary">
+          {watchMessage}
+        </p>
+      )}
       {sharedDetail && <p className="mt-2 text-[11px] leading-4 text-muted">{sharedDetail}</p>}
       <p className="mt-2 text-[11px] leading-4 text-muted">点击下面任意一个“去登录”，会打开工作浏览器并跳转到对应招聘网站登录页。</p>
       <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
         {tiles.map(({ platform, freshInfo, status }) => {
           const isOut = status === 'logged_out'
           const isChecking = status === 'checking'
+          // v55 图1：守望发现登录页丢了时，该行的文案直接说丢页原因，
+          // 不再留一句含糊的“未发现已打开的页面”。
+          const detail = loginWatch?.platform === platform && loginWatch.phase === 'tab_gone'
+            ? '登录页不在工作浏览器里，点下面“去登录”重新打开。'
+            : freshInfo?.detail
           return (
             <div
               key={platform}
@@ -194,7 +193,7 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
                   {EFFECTIVE_LABELS[status]}
                 </span>
               </div>
-              {!sharedDetail && freshInfo?.detail && <p className="mt-1 text-[11px] leading-4 text-muted">{freshInfo.detail}</p>}
+              {!sharedDetail && detail && <p className="mt-1 text-[11px] leading-4 text-muted">{detail}</p>}
               {freshInfo?.checked_at && status !== 'unknown' && !isChecking && (
                 <p className="mt-1 text-[11px] text-muted">
                   {new Date(freshInfo.checked_at).toLocaleString('zh-CN', { hour12: false })}查的

@@ -68,6 +68,10 @@ export interface OpenLoginResult {
   browserStarted?: boolean
   /** 是否复用了已打开的标签页（true = 切过去，没新开）。 */
   reusedTab?: boolean
+  /** 打开的登录页标签页 id（v55：后端复核过的那个，登录守望跟踪它）。 */
+  targetId?: string
+  /** v55：标签页已在检测同一路的 targets 里复核到才为 true。 */
+  verified?: boolean
   /** 给用户的状态/失败说明。 */
   message?: string
   /** v28：后端发现这次打开的浏览器调试端口不是 9222 时为 true。 */
@@ -108,8 +112,10 @@ async function openUrlInWorkBrowser(url: string): Promise<OpenLoginResult> {
     }, { timeoutMs: 60_000, retries: 0 })
     const data = await readJsonWithTimeout(res, 10_000).catch(() => ({})) as {
       ok?: boolean
+      target_id?: string
       browser_started?: boolean
       reused_tab?: boolean
+      verified?: boolean
       message?: string
       error?: string
       port_mismatch?: boolean
@@ -118,8 +124,10 @@ async function openUrlInWorkBrowser(url: string): Promise<OpenLoginResult> {
     if (res.ok && data.ok) {
       return {
         ok: true,
+        targetId: typeof data.target_id === 'string' ? data.target_id : undefined,
         browserStarted: Boolean(data.browser_started),
         reusedTab: Boolean(data.reused_tab),
+        verified: Boolean(data.verified),
         message: data.message || '已在工作浏览器打开。',
         portMismatch: Boolean(data.port_mismatch),
         chromePort: data.chrome_port,

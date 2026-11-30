@@ -483,6 +483,7 @@ function GettingStartedCard({
   expandSignal = 0,
   browserName = '浏览器',
   onLoginFeedback,
+  onLoginOpened,
 }: {
   onCheck: () => void
   checking: boolean
@@ -495,6 +496,9 @@ function GettingStartedCard({
   browserName?: string
   /** 登录按钮的启动/跳转反馈（接到首页提示条上）。 */
   onLoginFeedback?: (message: string) => void
+  /** 登录页打开成功后启动登录守望（v55：以前只有状态卡片的按钮会
+   * 守，这里的按钮点了等于没守，登上了卡片也不变）。 */
+  onLoginOpened?: (platform: PlatformId, targetId?: string | null) => void
 }) {
   const [loginBusy, setLoginBusy] = useState<PlatformId | null>(null)
 
@@ -515,7 +519,8 @@ function GettingStartedCard({
           : result.browserStarted
             ? `工作浏览器已启动，正在打开${PLATFORM_LABELS[platform]}登录页。`
             : `已在工作浏览器打开${PLATFORM_LABELS[platform]}登录页。`
-        onLoginFeedback?.(`${base}${portMismatchNote(result)}`)
+        onLoginFeedback?.(`${base}登录完成后会自动再查一次状态。${portMismatchNote(result)}`)
+        onLoginOpened?.(platform, result.targetId ?? null)
       } else {
         onLoginFeedback?.(result.message || '浏览器没连上，再点一次试试。')
       }
@@ -585,6 +590,8 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
     platformLoginRefreshing,
     platformLoginRefreshedAt,
     platformLoginRefreshError,
+    loginWatch,
+    startLoginWatch,
     updateGreetingJob,
     updateJobStatus,
     startTask,
@@ -1378,6 +1385,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
           expandSignal={preflightFailSignal}
           browserName={browserName}
           onLoginFeedback={setNotice}
+          onLoginOpened={startLoginWatch}
         />
       )}
       <div id="platform-login-card" className="scroll-mt-6">
@@ -1390,6 +1398,8 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
         refreshError={platformLoginRefreshError || null}
         checking={browserDiagLoading || platformLoginRefreshing}
         taskActive={activeTask != null}
+        loginWatch={loginWatch}
+        onLoginOpened={startLoginWatch}
       />
       </div>
       <BrowserDiagnosticsPanel diagnostics={browserDiag} onRefresh={fetchBrowserDiagnostics} />

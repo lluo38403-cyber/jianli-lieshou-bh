@@ -257,7 +257,7 @@ describe('DashboardPage workbench task panel', () => {
     const guide = await screen.findByRole('region', { name: '开始使用' })
     fireEvent.click(within(guide).getByRole('button', { name: '去BOSS 直聘登录' }))
     await waitFor(() => expect(
-      screen.getAllByText('工作浏览器已启动，正在打开BOSS 直聘登录页。').length,
+      screen.getAllByText('工作浏览器已启动，正在打开BOSS 直聘登录页。登录完成后会自动再查一次状态。').length,
     ).toBeGreaterThanOrEqual(1))
     expect(fetchMock).not.toHaveBeenCalledWith('/api/browser/launch', expect.anything())
     expect(openSpy).not.toHaveBeenCalled()
@@ -988,11 +988,11 @@ describe('DashboardPage persisted preflight and platform login status', () => {
     expect(within(guide).getByText('点击后会打开工作浏览器并跳转到对应招聘网站登录页。')).toBeTruthy()
     fireEvent.click(within(guide).getByRole('button', { name: '去BOSS 直聘登录' }))
     await waitFor(() => expect(
-      screen.getAllByText('已在工作浏览器打开BOSS 直聘登录页。').length,
+      screen.getAllByText('已在工作浏览器打开BOSS 直聘登录页。登录完成后会自动再查一次状态。').length,
     ).toBeGreaterThanOrEqual(1))
     fireEvent.click(within(guide).getByRole('button', { name: '去猎聘登录' }))
     await waitFor(() => expect(
-      screen.getAllByText('已在工作浏览器打开猎聘登录页。').length,
+      screen.getAllByText('已在工作浏览器打开猎聘登录页。登录完成后会自动再查一次状态。').length,
     ).toBeGreaterThanOrEqual(1))
     expect(fetchMock).not.toHaveBeenCalledWith('/api/browser/launch', expect.anything())
     expect(openSpy).not.toHaveBeenCalled()

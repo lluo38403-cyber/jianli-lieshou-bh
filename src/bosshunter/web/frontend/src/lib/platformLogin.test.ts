@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { PlatformLoginInfo } from '@/hooks/useDashboard'
 import {
   derivePlatformLoginStates,
+  evaluateLoginWatch,
+  findTargetById,
   getEffectiveLoginStatus,
   isPlatformLoginStale,
   mergePlatformLoginStates,
   PLATFORM_LOGIN_STALE_MS,
+  type LoginWatch,
 } from './platformLogin'
 
 // 与后端 tests/test_platform_login_state.py 同一套判定向量：前端推导
@@ -175,5 +178,55 @@ describe('mergePlatformLoginStates', () => {
     expect(mergePlatformLoginStates({ boss: oldRow }, {}).boss).toBe(oldRow)
     expect(mergePlatformLoginStates({}, { boss: newRow }).boss).toBe(newRow)
     expect(mergePlatformLoginStates(null, null)).toEqual({})
+  })
+})
+
+describe('evaluateLoginWatch', () => {
+  const now = Date.now()
+  const watch = (overrides: Partial<LoginWatch> = {}): LoginWatch => ({
+    platform: 'boss',
+    targetId: 't-9',
+    startedAt: now - 60_000,
+    until: now + 9 * 60_000,
+    phase: 'waiting',
+    ...overrides,
+  })
+  const freshLoggedIn: PlatformLoginInfo = { status: 'logged_in', checked_at: new Date(now).toISOString(), detail: '' }
+  const freshUnknown: PlatformLoginInfo = { status: 'unknown', checked_at: new Date(now).toISOString(), detail: '未发现已打开的 BOSS 直聘页面' }
+  const targets = [
+    { targetId: 't-1', url: 'https://www.zhipin.com/' },
+    { targetId: 't-9', url: 'https://www.zhipin.com/web/user/login' },
+  ]
+
+  it('stops as soon as the platform is freshly logged in', () => {
+    expect(evaluateLoginWatch(watch(), now, freshLoggedIn, targets)).toBe('stop')
+  })
+
+  it('keeps waiting while the login tab is still open on the login page', () => {
+    expect(evaluateLoginWatch(watch(), now, freshUnknown, targets)).toBe('waiting')
+  })
+
+  it('reports tab_gone when the opened login tab is no longer in the targets list', () => {
+    expect(evaluateLoginWatch(watch(), now, freshUnknown, [{ targetId: 't-1', url: 'https://www.zhipin.com/' }])).toBe('tab_gone')
+  })
+
+  it('keeps waiting when the targets list is temporarily unavailable', () => {
+    expect(evaluateLoginWatch(watch(), now, freshUnknown, null)).toBe('waiting')
+    expect(evaluateLoginWatch(watch(), now, freshUnknown, undefined)).toBe('waiting')
+  })
+
+  it('expires after the watch deadline even when the login tab is still open', () => {
+    expect(evaluateLoginWatch(watch(), now + 10 * 60_000, freshUnknown, targets)).toBe('expired')
+  })
+
+  it('does not stop on a stale logged-in row from a previous session', () => {
+    const staleLoggedIn: PlatformLoginInfo = { status: 'logged_in', checked_at: '2026-11-19T08:00:00', detail: '' }
+    expect(evaluateLoginWatch(watch(), now, staleLoggedIn, targets)).toBe('waiting')
+  })
+
+  it('findTargetById finds a tab by id and tells missing apart from unknown', () => {
+    expect(findTargetById(targets, 't-9')).toEqual(targets[1])
+    expect(findTargetById(targets, 't-nope')).toBeNull()
+    expect(findTargetById(null, 't-9')).toBeUndefined()
   })
 })

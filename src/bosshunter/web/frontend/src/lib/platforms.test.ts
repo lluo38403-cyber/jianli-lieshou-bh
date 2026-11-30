@@ -69,8 +69,10 @@ describe('openPlatformLogin', () => {
     fetchMock.mockResolvedValue(jsonResponse({ ok: true, target_id: 'target-1', browser_started: true, reused_tab: false, message: '已在工作浏览器打开。' }))
     await expect(openPlatformLogin('boss')).resolves.toEqual({
       ok: true,
+      targetId: 'target-1',
       browserStarted: true,
       reusedTab: false,
+      verified: false,
       message: '已在工作浏览器打开。',
       portMismatch: false,
       chromePort: undefined,
@@ -87,8 +89,10 @@ describe('openPlatformLogin', () => {
     fetchMock.mockResolvedValue(jsonResponse({ ok: true, target_id: 'target-1', browser_started: false, reused_tab: true, message: '已经打开了，直接切过去了。' }))
     await expect(openPlatformLogin('boss')).resolves.toEqual({
       ok: true,
+      targetId: 'target-1',
       browserStarted: false,
       reusedTab: true,
+      verified: false,
       message: '已经打开了，直接切过去了。',
       portMismatch: false,
       chromePort: undefined,

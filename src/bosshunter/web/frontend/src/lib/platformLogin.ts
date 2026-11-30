@@ -138,3 +138,56 @@ export function mergePlatformLoginStates(
   }
   return merged
 }
+
+/** 登录守望（v55 图1）：点了“去登录”之后自动复查的状态。
+ * waiting = 还在等用户在浏览器里登录；tab_gone = 打开的登录页已
+ * 不在工作浏览器里（关掉了、或落在了别的浏览器）；expired = 等满
+ * 上限还没登上。终态的两态要一直显示到用户下次点登录/登上，
+ * 不能像以前那样 90 秒一到就悄悄停下——扫码登录很容易超过 90 秒，
+ * 停下后卡片就永远停在“还没查过”。 */
+export type LoginWatchPhase = 'waiting' | 'tab_gone' | 'expired'
+
+export interface LoginWatch {
+  platform: PlatformId
+  /** 打开的登录页标签页 id（后端复核过的那个）；没有时只按平台状态守。 */
+  targetId: string | null
+  startedAt: number
+  until: number
+  phase: LoginWatchPhase
+}
+
+/** 守望上限 10 分钟：扫码登录（尤其单手操作）很容易超过以前的 90 秒。 */
+export const LOGIN_WATCH_MS = 10 * 60 * 1000
+
+/** 在诊断的 targets 列表里按 id 找标签页；列表拿不到时返回 undefined（不知道）。 */
+export function findTargetById(targets: unknown, targetId: string): Record<string, unknown> | null | undefined {
+  if (!Array.isArray(targets)) return undefined
+  for (const target of targets) {
+    if (typeof target === 'object' && target !== null && String((target as Record<string, unknown>).targetId || '') === targetId) {
+      return target as Record<string, unknown>
+    }
+  }
+  return null
+}
+
+export type LoginWatchStep = 'stop' | 'waiting' | 'tab_gone' | 'expired'
+
+/** 守望每轮的纯判定（无定时器、无请求，可单测）：
+ * - 平台已是新鲜的已登录 → stop；
+ * - 过了 until 还没登上 → expired；
+ * - 诊断拿到了 targets 列表、打开的登录页 id 不在里面 → tab_gone；
+ * - 其余（列表暂时拿不到、页还在）→ waiting。 */
+export function evaluateLoginWatch(
+  watch: LoginWatch,
+  nowMs: number,
+  loginInfo: PlatformLoginInfo | undefined | null,
+  targets: unknown,
+): LoginWatchStep {
+  if (loginInfo?.status === 'logged_in' && !isPlatformLoginStale(loginInfo, nowMs)) return 'stop'
+  if (nowMs > watch.until) return 'expired'
+  if (watch.targetId) {
+    const found = findTargetById(targets, watch.targetId)
+    if (found === null) return 'tab_gone'
+  }
+  return 'waiting'
+}

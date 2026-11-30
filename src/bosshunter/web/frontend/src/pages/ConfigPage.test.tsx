@@ -75,7 +75,7 @@ it('points the guide at the enabled search platform when BOSS is off', async () 
   }))
   render(<UpdateProvider><ConfigPage /></UpdateProvider>)
 
-  const keyword = await screen.findByPlaceholderText('比如：人力、产品运营')
+  const keyword = await screen.findByLabelText('想找的岗位输入')
   const city = screen.getByPlaceholderText('如：深圳')
   expect(document.querySelector('[data-tour="search-keywords"]')?.contains(keyword)).toBe(true)
   expect(document.querySelector('[data-tour="search-city"]')?.contains(city)).toBe(true)
@@ -236,9 +236,9 @@ it('adds a keyword with the Add button and no longer shows the stale warning', a
     return new Response(JSON.stringify(body), { status: 200 })
   }))
   render(<UpdateProvider><ConfigPage /></UpdateProvider>)
-  const keywordInput = await screen.findByPlaceholderText('比如：人力、产品运营')
+  const keywordInput = await screen.findByLabelText('想找的岗位输入')
   expect(screen.queryByText(/不然保存不了/)).toBeNull()
-  const tagsBox = keywordInput.closest('div')!.parentElement as HTMLElement
+  const tagsBox = keywordInput.closest('div')!.parentElement!.parentElement as HTMLElement
   fireEvent.change(keywordInput, { target: { value: '产品经理' } })
   fireEvent.click(within(tagsBox).getByRole('button', { name: '添加' }))
   expect(within(tagsBox).getByText('产品经理')).toBeTruthy()
