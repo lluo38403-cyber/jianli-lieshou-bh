@@ -166,3 +166,28 @@ it('启动接口抛错时同样显示错误、按钮恢复可点（v36）', asyn
   expect((screen.getByRole('button', { name: '重新采集' }) as HTMLButtonElement).disabled).toBe(false)
   expect(close).not.toHaveBeenCalled()
 })
+
+it('syncs the settings role picks into the dialog keywords (v56 图6-7)', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    const data = url === '/api/config'
+      ? {
+          search: {
+            keywords: ['仓库文员'],
+            role_picks: [
+              { label: '国内电商运营' },
+              { label: '跨境电商运营' },
+              { label: '仓库管理员' },
+              { label: '物流专员' },
+              { label: '仓库文员' },
+            ],
+            cities: ['北京'],
+          },
+        }
+      : url.startsWith('/api/collection/runs') ? [] : { ok: true, cities: [] }
+    return new Response(JSON.stringify(data), { status: 200 })
+  }))
+  render(<CollectJobsDialog open activeTask={null} onClose={vi.fn()} onStart={vi.fn(async () => ({ ok: true }))} />)
+  // 方向在前、原关键词去重后跟在后面，只影响本轮。
+  await screen.findByDisplayValue('国内电商运营, 跨境电商运营, 仓库管理员, 物流专员, 仓库文员')
+})

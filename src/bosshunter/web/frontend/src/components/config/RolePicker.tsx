@@ -187,7 +187,7 @@ export function RolePicker({
       </div>
       <p className="mt-1 text-xs text-muted">
         {value.length === 0
-          ? '没选方向时按关键词搜，搜得宽；下拉里选了方向后只找这些方向里的岗位，比如“电商财务”就不会再混进来了。'
+          ? '没选方向时按关键词搜，搜得宽；下拉里选了方向后只找这些方向里的岗位。'
           : `已选 ${value.length} 个方向（全局）${keywords.length > 0 ? `、${keywords.length} 个关键词（仅本平台）` : ''}：搜岗和打分只认这些方向里的岗位。`}
       </p>
     </div>

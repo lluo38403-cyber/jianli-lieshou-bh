@@ -90,9 +90,20 @@ function draftFromConfig(config: Record<string, any> | null, platform: PlatformI
   const cities = Array.isArray(configured.cities) && configured.cities.length
     ? configured.cities
     : platform === 'boss' ? (config?.profile?.target_cities || []) : []
+  // v56 图6-7：设置里选的方向（search.role_picks，全局）以前没读进来，
+  // 弹窗只显示了本平台的关键词（如“仓库文员”）。方向和关键词一起拼进
+  // 这一行的搜索词，弹窗和设置看到的就是同一份，提交后这一轮也按这份
+  // 找；只影响本轮，不写回配置。
+  const rolePickLabels = Array.isArray(config?.search?.role_picks)
+    ? config.search.role_picks.map((pick: any) => String(pick?.label || '').trim()).filter(Boolean)
+    : []
+  const baseKeywords = Array.isArray(configured.keywords) ? configured.keywords.map((keyword: unknown) => String(keyword).trim()).filter(Boolean) : []
+  const keywords = [...rolePickLabels, ...baseKeywords].filter(
+    (keyword, index, values) => values.indexOf(keyword) === index,
+  )
   return {
     enabled: config?.platforms?.[platform]?.enabled ?? platform === 'boss',
-    keywords: Array.isArray(configured.keywords) ? configured.keywords.join(', ') : '',
+    keywords: keywords.join(', '),
     cities: cities.join(', '),
     cityCodes: configured.city_codes && typeof configured.city_codes === 'object'
       ? Object.entries(configured.city_codes).map(([city, code]) => `${city}=${code}`).join(', ')

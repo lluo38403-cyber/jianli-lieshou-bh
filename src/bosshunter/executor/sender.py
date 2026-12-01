@@ -30,6 +30,7 @@ from bosshunter.antibot import (
 from bosshunter.browser import (
     new_tab,
     minimize_tab,
+    activate_tab,
     close_tab,
     evaluate,
     click_at,
@@ -433,6 +434,69 @@ def _handle_greet_popup(
     return {"success": True, "action": "no_popup"}
 
 
+def _apply_browser_visibility(target_id: str, show_browser: bool) -> None:
+    """Show or hide the window holding this tab (v56 图2-3).
+
+    开关开着：把窗口带到前台，用户能看着投；关着（默认）：立刻最小化，
+    投递全程后台静默跑。成败都不影响投递本身，失败静默跳过。
+    """
+    try:
+        if show_browser:
+            activate_tab(target_id)
+        else:
+            minimize_tab(target_id)
+    except Exception:
+        pass
+
+
+def _handle_continue_chat_prompt(target_id: str) -> dict:
+    """Handle BOSS's “already chatted with this Boss” prompt (v56 图4-5).
+
+    同一个 Boss/公司之前沟通过、现在投它家另一个岗位时，BOSS 会在聊天页
+    弹“温馨提示：您与该Boss已沟通过，是否就新职位继续沟通？”，按钮是
+    “沟通新职位”/“取消”。以前这里没人处理：聊天页迟迟对不上新岗位，
+    _wait_for_chat_page 超时后报“未进入具体聊天会话，可能是BOSS继续
+    沟通跳转失败”。现在看到这个弹窗就点“沟通新职位”，让会话切到新
+    岗位再继续发招呼语；没弹窗时什么都不做、直接返回。
+    """
+    result = _parse_js_result(evaluate(target_id, """
+    (() => {
+        const visible = (element) => {
+            if (!element) return false;
+            const rect = element.getBoundingClientRect();
+            const style = getComputedStyle(element);
+            return !!(rect.width && rect.height && style.display !== 'none'
+                && style.visibility !== 'hidden' && style.pointerEvents !== 'none');
+        };
+        const dialogs = Array.from(document.querySelectorAll('.dialog-wrap, [class*="dialog"], [role="dialog"]'))
+            .filter(visible);
+        const prompt = dialogs.find((element) => {
+            const text = (element.innerText || element.textContent || '').trim();
+            return /已沟通过/.test(text) && /就新职位/.test(text);
+        });
+        if (!prompt) return JSON.stringify({success: true, clicked: false});
+        const buttons = Array.from(prompt.querySelectorAll('button, [role="button"], a'))
+            .filter((element) => {
+                if (!visible(element) || element.disabled || element.classList.contains('disabled')) return false;
+                return /沟通新职位/.test((element.innerText || element.textContent || '').trim());
+            });
+        const button = buttons[0];
+        if (!button) return JSON.stringify({success: false, error: 'continue_chat_button_missing'});
+        button.click();
+        return JSON.stringify({success: true, clicked: true});
+    })()
+    """))
+    if not result.get("success"):
+        return {
+            **result,
+            "history_detail": "检测到“已沟通过”提示，但没找到“沟通新职位”按钮",
+            "skip_backoff": True,
+        }
+    if result.get("clicked"):
+        return {"success": True, "action": "continue_chat_confirmed", "clicked": True}
+    return {"success": True, "action": "no_continue_prompt", "clicked": False}
+
+
 def _chat_target_matches_job(target_id: str, job: dict) -> bool:
     job_id = json.dumps(str(job.get("id") or ""), ensure_ascii=False)
     company = json.dumps(str(job.get("company") or ""), ensure_ascii=False)
@@ -470,6 +534,7 @@ def _wait_for_chat_page(
     job: dict | None = None,
     excluded_target_ids: set[str] | None = None,
     log=None,
+    show_browser: bool = False,
 ) -> dict:
     """等聊天页打开；每次浏览器调用后都查停下，免得一次等几十分钟。
 
@@ -481,6 +546,12 @@ def _wait_for_chat_page(
         if _sleep_or_stop(0.5, stop_event):
             close_tab(target_id)
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
+        # v56 图4：同公司换岗位时 BOSS 会在聊天页弹“已沟通过，是否就
+        # 新职位继续沟通？”——每轮都看一眼，有就点“沟通新职位”，会话
+        # 切到新岗位后下面的匹配才能通过；没弹窗时这次调用什么都不做。
+        continue_result = _handle_continue_chat_prompt(target_id)
+        if not continue_result.get("success"):
+            return continue_result
         url_now = evaluate(target_id, "location.pathname")
         if _stop_requested(stop_event):
             close_tab(target_id)
@@ -504,6 +575,9 @@ def _wait_for_chat_page(
                     and "/web/geek/chat" in candidate_url
                     and _chat_target_matches_job(candidate_id, job)
                 ):
+                    # v56 图2-3：站点自己新开的聊天标签会把窗口带到前台——
+                    # 开关关着就地把它最小化，别等认领后才处理；开着就留着给用户看。
+                    _apply_browser_visibility(candidate_id, show_browser)
                     return {"success": True, "target_id": candidate_id, "opened_new_tab": True}
                 if _stop_requested(stop_event):
                     close_tab(target_id)
@@ -529,18 +603,16 @@ def _click_chat_button(target_id: str, stop_event, attempts: int = 30) -> dict:
     return last_result
 
 
-def _adopt_chat_target(current_target_id: str, chat_ready: dict) -> str:
+def _adopt_chat_target(current_target_id: str, chat_ready: dict, show_browser: bool = False) -> str:
     """Switch to a matching chat tab and close the superseded job tab."""
     next_target_id = str(chat_ready.get("target_id") or current_target_id)
     if next_target_id != current_target_id:
         close_tab(current_target_id)
         # v54：站内自己开的聊天标签绕过了 /new 的最小化（建标签时没
-        # 人管它），认领后立刻把它的窗口最小化，不让工作浏览器闪到
-        # 前台。失败也不影响投递，静默跳过。
-        try:
-            minimize_tab(next_target_id)
-        except Exception:
-            pass
+        # 人管它），认领后立刻处理它的窗口；v56：开关关着就最小化，
+        # 不让工作浏览器闪到前台，开着就带到前台给用户看。失败也不
+        # 影响投递，静默跳过。
+        _apply_browser_visibility(next_target_id, show_browser)
     return next_target_id
 
 
@@ -619,6 +691,7 @@ def _verify_greeting_in_chat_list(
     greeting: str,
     stop_event,
     attempts: int = 6,
+    show_browser: bool = False,
 ) -> bool:
     """Confirm an ambiguous send from the matching BOSS chat-list row.
 
@@ -635,6 +708,9 @@ def _verify_greeting_in_chat_list(
     target_id = new_tab("https://www.zhipin.com/web/geek/chat", background=True)
     if not target_id:
         return False
+
+    # v56 图2-3：核验用的聊天列表标签也按开关处理窗口。
+    _apply_browser_visibility(target_id, show_browser)
 
     try:
         wait_for_load(target_id, timeout=10, stop_event=stop_event)
@@ -911,6 +987,11 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
     if not target_id:
         return {"success": False, "error": "open_page_failed", "history_detail": "无法打开页面", "skip_backoff": True}, None
 
+    # v56 图2-3：岗位页一打开就按开关处理窗口——关着立刻最小化、
+    # 开着带到前台；别等站点新开聊天标签把窗口闪到前台才处理。
+    show_browser = bool(throttle_config.get("_show_delivery_browser", False))
+    _apply_browser_visibility(target_id, show_browser)
+
     if _stop_requested(stop_event):
         close_tab(target_id)
         return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None
@@ -982,6 +1063,13 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         return popup_result, target_id
     contact_action = str(popup_result.get("action") or "no_popup")
 
+    # v56 图4：点完沟通按钮、等聊天页之前先看一眼“已沟通过”提示——
+    # 已经弹出来了就现在点“沟通新职位”；还没弹也不怕，等聊天页的
+    # 循环里每轮还会再看。
+    continue_result = _handle_continue_chat_prompt(target_id)
+    if not continue_result.get("success"):
+        return continue_result, target_id
+
     navigation_attempts = int(throttle_config.get("_chat_navigation_attempts", 20))
     chat_ready = _wait_for_chat_page(
         target_id,
@@ -990,9 +1078,10 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         job,
         excluded_target_ids=existing_target_ids,
         log=throttle_config.get("_workbench_log"),
+        show_browser=show_browser,
     )
     if chat_ready.get("success"):
-        target_id = _adopt_chat_target(target_id, chat_ready)
+        target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
     if chat_ready.get("error") == "stopped":
         return chat_ready, None
     if not chat_ready.get("success") and contact_action not in {
@@ -1009,6 +1098,10 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             if not popup_result.get("success"):
                 return popup_result, target_id
             contact_action = str(popup_result.get("action") or "no_popup")
+            # v56 图4：兜底重进之后也看一眼“已沟通过”提示。
+            continue_result = _handle_continue_chat_prompt(target_id)
+            if not continue_result.get("success"):
+                return continue_result, target_id
             chat_ready = _wait_for_chat_page(
                 target_id,
                 stop_event,
@@ -1016,15 +1109,16 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 job,
                 excluded_target_ids=existing_target_ids,
                 log=throttle_config.get("_workbench_log"),
+                show_browser=show_browser,
             )
             if chat_ready.get("success"):
-                target_id = _adopt_chat_target(target_id, chat_ready)
+                target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
             if chat_ready.get("error") == "stopped":
                 return chat_ready, None
 
     if not chat_ready.get("success"):
         if contact_action == "first_contact_submitted":
-            if _verify_greeting_in_chat_list(job, greeting, stop_event):
+            if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
                 close_tab(target_id)
                 return {
                     "success": True,
@@ -1095,7 +1189,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                         "verified": True,
                         "first_contact": True,
                     }, None
-                if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event):
+                if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
                     close_tab(target_id)
                     return {
                         "success": True,
@@ -1109,7 +1203,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                     "history_detail": f"{label}曾出现但未稳定保留在会话中",
                     "skip_backoff": True,
                 }, target_id
-        if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event):
+        if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
             close_tab(target_id)
             return {
                 "success": True,
@@ -1225,7 +1319,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             if _message_delivery_state(target_id, greeting) == "delivered":
                 close_tab(target_id)
                 return {"success": True, "verified": True}, None
-            if _verify_greeting_in_chat_list(job, greeting, stop_event):
+            if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
                 close_tab(target_id)
                 return {
                     "success": True,
@@ -1239,7 +1333,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 "skip_backoff": True,
             }, target_id
 
-    if _verify_greeting_in_chat_list(job, greeting, stop_event):
+    if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
         close_tab(target_id)
         return {
             "success": True,
@@ -1356,6 +1450,13 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     # 防检测层要用的上下文：数据库连接（验证码 hold / 熔断）与面板日志。
     throttle_config["_db"] = db
     throttle_config["_workbench_log"] = config.get("_workbench_log")
+    # v56 图2-3：投递时是否显示浏览器视窗（配置 ui.show_delivery_browser，
+    # 默认关）。开关只管“看不看得到”：开着就把窗口带到前台，关着全程
+    # 最小化、后台静默跑；验证码 hold 仍按 antibot 的规则置前（那是
+    # 唯一必须人眼看见的场景）。
+    throttle_config["_show_delivery_browser"] = bool(
+        (config.get("ui") or {}).get("show_delivery_browser", False)
+    )
     try:
         access_guard.ensure_unlocked()
     except PlatformSafetyStop as exc:

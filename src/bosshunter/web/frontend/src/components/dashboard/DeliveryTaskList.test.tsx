@@ -40,6 +40,8 @@ function renderList(
     onStop?: (taskId: string) => void
     onForceStop?: () => void
     forceStopVisible?: boolean
+    showBrowser?: boolean
+    onShowBrowserChange?: (value: boolean) => void
   } = {},
 ) {
   return render(
@@ -189,5 +191,19 @@ describe('DeliveryTaskList', () => {
     expect(screen.queryByRole('button', { name: '暂停' })).toBeNull()
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull()
     expect(screen.queryByRole('button', { name: '停下' })).toBeNull()
+  })
+
+  it('shows the show-browser switch off by default and reports toggles (v56 图2-3)', () => {
+    const onShowBrowserChange = vi.fn()
+    renderList([buildTask({})], [], { showBrowser: false, onShowBrowserChange })
+    const toggle = screen.getByRole('switch', { name: '显示浏览器' })
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    fireEvent.click(toggle)
+    expect(onShowBrowserChange).toHaveBeenCalledWith(true)
+  })
+
+  it('shows the show-browser switch on when the config has it on (v56 图2-3)', () => {
+    renderList([buildTask({})], [], { showBrowser: true, onShowBrowserChange: vi.fn() })
+    expect(screen.getByRole('switch', { name: '显示浏览器' }).getAttribute('aria-checked')).toBe('true')
   })
 })

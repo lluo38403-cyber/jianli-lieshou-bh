@@ -1166,6 +1166,27 @@ def _take_active_delivery(task: WorkbenchTask) -> dict | None:
 		return None
 
 
+def _deliver_paused_reason(report: dict, suspended_platforms: list[str]) -> str:
+	"""Why this round's jobs were not sent (v56 图10-11).
+
+	熔断是最常见的原因；其次是本轮的 stop_reason。查不到原因返回 ""，
+	调用方保留原来的短句。
+	"""
+	if suspended_platforms:
+		labels = {"boss": "BOSS 直聘", "zhilian": "智联招聘", "51job": "前程无忧", "liepin": "猎聘"}
+		names = "、".join(labels.get(platform, platform) for platform in suspended_platforms)
+		return f"{names}连续失败触发了熔断，今天不再投，明天自动恢复"
+	return {
+		"stopped": "任务已停下",
+		"captcha": "触发了验证码",
+		"rate_limit": "触发了频率限制",
+		"blocked": "账号或请求被拦截",
+		"consecutive_errors": "连续错误过多",
+		"daily_limit": "今日发送额度已用完",
+		"no_ready_jobs": "没有可投的岗位",
+	}.get(str(report.get("stop_reason") or ""), "")
+
+
 def _execute_deliver(task: WorkbenchTask, config: dict) -> None:
 	"""Run one delivery worker and drain batches queued while it is active."""
 	_set_task_phase(task, "delivering")
@@ -1373,7 +1394,28 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 	if quota_deferred_count:
 		_log(task, f"{quota_deferred_count} 个岗位因今日发送额度未执行，已保留在“待发送招呼语”")
 	if paused_count:
-		_log(task, f"{paused_count} 个岗位本轮未执行，已保留在“待发送招呼语”")
+		# v56 图10-11：本轮没投出去不能只写“未执行”不写原因——任务卡片
+		# 只展示最后一条日志，原因必须写进这一行。熔断是最常见的原因
+		# （本轮新触发的 + 本轮开始前就已挂起的都算）；其次是本轮的
+		# stop_reason（停下/风控/额度）。查不到原因时才保留原来的短句。
+		suspended_now: list[str] = []
+		try:
+			db = get_db(DATA_DIR / "bosshunter.db")
+			try:
+				suspended_now = breaker_suspended_platforms(db)
+			finally:
+				db.close()
+		except Exception:
+			suspended_now = []
+		suspended = list(dict.fromkeys(
+			[str(p) for p in (report.get("platform_suspended") or [])]
+			+ [str(p) for p in suspended_now]
+		))
+		paused_reason = _deliver_paused_reason(report, suspended)
+		if paused_reason:
+			_log(task, f"{paused_count} 个岗位本轮未执行，已保留在“待发送招呼语”（{paused_reason}）")
+		else:
+			_log(task, f"{paused_count} 个岗位本轮未执行，已保留在“待发送招呼语”")
 
 	stop_reason = report.get("stop_reason")
 	if stop_reason:

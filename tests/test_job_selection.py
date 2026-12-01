@@ -256,6 +256,7 @@ class JobSelectionTests(unittest.TestCase):
         with patch("bosshunter.executor.sender.new_tab", return_value="target-1"), \
              patch("bosshunter.executor.sender.evaluate", side_effect=evaluate_results) as evaluate_mock, \
              patch("bosshunter.executor.sender._detect_greet_popup", return_value={"success": True, "popup": False}), \
+             patch("bosshunter.executor.sender._handle_continue_chat_prompt", return_value={"success": True, "action": "no_continue_prompt", "clicked": False}), \
              patch("bosshunter.executor.sender._wait_for_chat_page", return_value={"success": True, "target_id": "target-1"}), \
              patch("bosshunter.executor.sender._message_delivery_state", side_effect=["missing", "missing", "missing", "delivered", "delivered"]), \
              patch("bosshunter.executor.sender._submit_chat_message_background", return_value={"success": False}), \
@@ -471,6 +472,7 @@ class JobSelectionTests(unittest.TestCase):
 
         with patch("bosshunter.executor.sender.evaluate", return_value="/web/geek/chat"), \
              patch("bosshunter.executor.sender._chat_target_matches_job", return_value=False) as matches_job, \
+             patch("bosshunter.executor.sender._handle_continue_chat_prompt", return_value={"success": True, "action": "no_continue_prompt", "clicked": False}), \
              patch("bosshunter.executor.sender.get_page_targets", return_value=[]), \
              patch("bosshunter.executor.sender.time.sleep"):
             result = _wait_for_chat_page("target-1", None, attempts=1, job=job)
@@ -506,6 +508,7 @@ class JobSelectionTests(unittest.TestCase):
 
         with patch("bosshunter.executor.sender.evaluate", return_value="/job_detail/expected-job"), \
              patch("bosshunter.executor.sender._chat_target_matches_job", return_value=True) as matches_job, \
+             patch("bosshunter.executor.sender._handle_continue_chat_prompt", return_value={"success": True, "action": "no_continue_prompt", "clicked": False}), \
              patch("bosshunter.executor.sender.get_page_targets", return_value=targets), \
              patch("bosshunter.executor.sender.time.sleep"):
             result = _wait_for_chat_page(
@@ -530,6 +533,7 @@ class JobSelectionTests(unittest.TestCase):
             return "/job_detail/expected-job"
 
         with patch("bosshunter.executor.sender.evaluate", side_effect=slow_evaluate), \
+             patch("bosshunter.executor.sender._handle_continue_chat_prompt", return_value={"success": True, "action": "no_continue_prompt", "clicked": False}), \
              patch("bosshunter.executor.sender.get_page_targets", return_value=[]), \
              patch("bosshunter.executor.sender.close_tab") as close_tab:
             result = _wait_for_chat_page("target-1", stop_event, attempts=20)
@@ -543,6 +547,7 @@ class JobSelectionTests(unittest.TestCase):
 
         log = Mock()
         with patch("bosshunter.executor.sender.evaluate", return_value="/job_detail/expected-job"), \
+             patch("bosshunter.executor.sender._handle_continue_chat_prompt", return_value={"success": True, "action": "no_continue_prompt", "clicked": False}), \
              patch("bosshunter.executor.sender.get_page_targets", return_value=[]), \
              patch("bosshunter.executor.sender.time.sleep"):
             result = _wait_for_chat_page("target-1", None, attempts=6, log=log)

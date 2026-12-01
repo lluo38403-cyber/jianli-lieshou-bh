@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 from bosshunter.antibot import handle_page_risk, human_browse, micro_pause
-from bosshunter.browser import close_tab, evaluate, new_tab, wait_for_load
+from bosshunter.browser import activate_tab, close_tab, evaluate, minimize_tab, new_tab, wait_for_load
 from bosshunter.db import record_platform_login_state
 from bosshunter.platform_safety import PlatformAccessGuard, PlatformSafetyStop
 
@@ -271,6 +271,15 @@ def _deliver_via_detail_page(job: dict, throttle_config: dict, platform: str) ->
     target_id = new_tab(url, background=True)
     if not target_id:
         return {"success": False, "error": "open_page_failed", "history_detail": "无法打开岗位详情页", "skip_backoff": True}, None
+    # v56 图2-3：详情页一打开就按“显示浏览器”开关处理窗口——关着
+    # 最小化、后台静默跑，开着带到前台；和 BOSS 投递同一规则。
+    try:
+        if bool(throttle_config.get("_show_delivery_browser", False)):
+            activate_tab(target_id)
+        else:
+            minimize_tab(target_id)
+    except Exception:
+        pass
     if _stop_requested(stop_event):
         close_tab(target_id)
         return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}, None

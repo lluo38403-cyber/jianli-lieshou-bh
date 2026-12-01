@@ -618,6 +618,21 @@ describe('DashboardPage scoring dialog confirm behaviour', () => {
     expect((await screen.findByRole('progressbar', { name: '打分进度' })).getAttribute('aria-valuenow')).toBe('0')
   })
 
+  it('shows pause and stop controls on the jobs page while a collection task runs (v56 图8-9)', async () => {
+    workbenchPayload = baseWorkbench({ task: buildTask({ mode: 'collect', label: '单独采集', status: 'running' }) })
+    const fetchFn = stubDashboardFetch()
+    render(<UpdateProvider><DashboardPage view="jobs" /></UpdateProvider>)
+    const pauseButton = await screen.findByRole('button', { name: '暂停' })
+    expect(pauseButton).toBeTruthy()
+    expect(screen.getByRole('button', { name: '停下' })).toBeTruthy()
+    fireEvent.click(pauseButton)
+    await waitFor(() => {
+      const pauseCalls = fetchFn.mock.calls.filter(([input, init]) =>
+        String(input) === '/api/workbench/task/task-1/pause' && init?.method === 'POST')
+      expect(pauseCalls.length).toBeGreaterThan(0)
+    })
+  })
+
   it('refreshes progress, job scores and counts without losing the selection or requiring a page reload', async () => {
     vi.useFakeTimers()
     try {

@@ -70,6 +70,9 @@ describe('RolePicker', () => {
     const input = screen.getByLabelText('想找的岗位输入')
     fireEvent.change(input, { target: { value: '不存在的岗位xyz' } })
     expect(screen.getByText(/没找到/)).toBeTruthy()
+    // v56 图1：提示里不再举“电商财务”的例子。
+    expect(screen.getByText(/只找这些方向里的岗位/)).toBeTruthy()
+    expect(screen.queryByText(/电商财务/)).toBeNull()
   })
 
   it('adds typed text as a keyword on Enter when there is no suggestion', () => {

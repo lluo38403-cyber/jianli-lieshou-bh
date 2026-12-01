@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import type { DeliveryJob, WorkbenchTask } from '@/hooks/useDashboard'
 import { PLATFORM_SHORT_LABELS } from '@/lib/platforms'
+import { Switch } from '@/components/ui/switch'
 import { WaitCountdown } from '@/components/dashboard/WaitCountdown'
 
 /** 只展示会投递的任务：确认投递、运行全流程（包含投递阶段）、单独监测
@@ -62,6 +63,8 @@ export function DeliveryTaskList({
   skipWaitBusyId,
   onForceStop,
   forceStopVisible,
+  showBrowser = false,
+  onShowBrowserChange,
 }: {
   tasks: WorkbenchTask[]
   deliveryJobs: DeliveryJob[]
@@ -73,6 +76,9 @@ export function DeliveryTaskList({
   skipWaitBusyId?: string | null
   onForceStop?: () => void
   forceStopVisible?: boolean
+  /** v56 图2-3：投递时是否显示浏览器视窗，默认关。 */
+  showBrowser?: boolean
+  onShowBrowserChange?: (value: boolean) => void
 }) {
   const deliveryTasks = tasks
     .filter(task => DELIVERY_MODES.has(task.mode) && !HIDDEN_TASK_STATUSES.has(task.status))
@@ -91,9 +97,15 @@ export function DeliveryTaskList({
           <h3 className="text-base font-black">投递任务</h3>
           <p className="mt-1 text-xs text-muted">正在投、刚投完的任务都在这儿；中途停下的任务已经结束，不会留在这儿。已经投出去的岗位在下面“已投出的岗位”里。</p>
         </div>
-        {runningCount > 0 && (
-          <span className="rounded-full bg-secondary px-3 py-1 text-xs font-black text-primary">正在投 {runningCount} 个任务</span>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-xs font-bold text-muted" title="开着投递时显示浏览器窗口，关着后台静默跑">
+            显示浏览器
+            <Switch aria-label="显示浏览器" checked={showBrowser} onChange={value => onShowBrowserChange?.(value)} />
+          </label>
+          {runningCount > 0 && (
+            <span className="rounded-full bg-secondary px-3 py-1 text-xs font-black text-primary">正在投 {runningCount} 个任务</span>
+          )}
+        </div>
       </div>
 
       {deliveryTasks.length === 0 ? (

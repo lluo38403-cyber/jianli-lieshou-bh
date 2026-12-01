@@ -2366,10 +2366,15 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const { config } = useConfig()
   // 分数发光的门槛就是“多少分以上才投”：配置里改了阈值，发光跟着变。
   const scoreThreshold = typeof config?.scoring?.threshold === 'number' ? config.scoring.threshold : 60
-  const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench } = useDashboard('workbench')
+  const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench, pauseTask, resumeTask, stopTask } = useDashboard('workbench')
   const deliveryTask = deliveryWorkbench.task?.mode === 'deliver'
     ? deliveryWorkbench.task
     : deliveryWorkbench.last_task?.mode === 'deliver' ? deliveryWorkbench.last_task : null
+  // v56 图8-9：找工作页的任务控制——运行中的找工作/全流程任务在这里
+  // 也能暂停/停下，和“投递跟进”页的卡片同一套接口、同一状态。
+  const jobsActiveTask = deliveryWorkbench.task
+  const jobsTaskControllable = jobsActiveTask != null
+    && ['running', 'paused', 'stopping'].includes(jobsActiveTask.status)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -2863,6 +2868,30 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
       {notice && <div className="mb-4 rounded-xl bg-secondary px-4 py-3 text-sm text-primary">{notice}</div>}
       <div className="mb-3">
         <TaskPhaseProgress task={deliveryWorkbench.task || deliveryWorkbench.last_task} />
+        {jobsTaskControllable && jobsActiveTask && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {jobsActiveTask.status === 'running' && (
+              <Button variant="secondary" size="sm" onClick={() => { void pauseTask(jobsActiveTask.id).catch(err => setNotice(err instanceof Error ? `没暂停：${err.message}` : '没暂停，请稍后再试。')) }}>
+                暂停
+              </Button>
+            )}
+            {jobsActiveTask.status === 'paused' && (
+              <Button size="sm" onClick={() => { void resumeTask(jobsActiveTask.id).catch(err => setNotice(err instanceof Error ? `没继续：${err.message}` : '没继续，请稍后再试。')) }}>
+                继续
+              </Button>
+            )}
+            {jobsActiveTask.status === 'stopping' ? (
+              <Button variant="secondary" size="sm" disabled>正在停下…</Button>
+            ) : (
+              <Button variant="secondary" size="sm" onClick={() => {
+                if (!window.confirm(`要停下现在的${jobsActiveTask.label}任务吗？已经找到的岗位都留着，没处理完的下次再来。`)) return
+                void stopTask(jobsActiveTask.id).catch(err => setNotice(err instanceof Error ? `没停下来：${err.message}` : '没停下来，请稍后再试。'))
+              }}>
+                停下
+              </Button>
+            )}
+          </div>
+        )}
         <p className="mt-2 text-xs text-muted">
           岗位与评分进度每 5 秒自动刷新；每完成一个岗位后更新评分计数。
           {jobsRefreshedAt && ` 岗位更新于 ${jobsRefreshedAt.toLocaleTimeString('zh-CN', { hour12: false })}`}
@@ -3132,6 +3161,31 @@ function MonitorExecutionView({
     : visibleHistory.slice(0, 8)
   const [replyDrafts, setReplyDrafts] = useState<Record<number, string>>({})
   const [notice, setNotice] = useState('')
+  /** v56 图2-3：投递时是否显示浏览器视窗（配置 ui.show_delivery_browser，
+   * 默认关）。开关改了马上保存（和“找新岗位的设置”里的风控开关同一
+   * 条保存链路），不用再去设置页点保存。 */
+  const { config, updateConfig } = useConfig()
+  const showBrowser = Boolean(config?.ui?.show_delivery_browser)
+  const saveShowBrowser = (value: boolean) => {
+    if (!config) return
+    updateConfig('ui.show_delivery_browser', value)
+    const next = JSON.parse(JSON.stringify(config))
+    next.ui = { ...(next.ui ?? {}), show_delivery_browser: value }
+    void fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    })
+      .then(async response => {
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || !data.success) throw new Error(data.error || '没保存上')
+        setNotice(value ? '已保存：投递时会显示浏览器窗口。' : '已保存：投递时浏览器保持在后台。')
+      })
+      .catch(() => {
+        updateConfig('ui.show_delivery_browser', !value)
+        setNotice('显示浏览器开关没保存上，检查一下网络。')
+      })
+  }
   const [openingChatId, setOpeningChatId] = useState<number | null>(null)
   const [preparingReplyId, setPreparingReplyId] = useState<number | null>(null)
 
@@ -3267,6 +3321,8 @@ function MonitorExecutionView({
         skipWaitBusyId={skipWaitBusyId}
         onForceStop={onForceStopTask}
         forceStopVisible={forceStopVisible}
+        showBrowser={showBrowser}
+        onShowBrowserChange={saveShowBrowser}
       />
       <div className="mb-4 flex flex-wrap gap-2">
         {[

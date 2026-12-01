@@ -238,6 +238,13 @@ DEFAULTS: dict[str, Any] = {
         # 符合评分标准的直接投递（v48）：打分完成后直接投递分数 >= 阈值的岗位。
         "auto_deliver_ready": False,
     },
+    "ui": {
+        # v56 图2-3：投递时是否显示浏览器任务视窗。默认关——投递全程
+        # 浏览器窗口保持最小化、后台静默跑；用户在“投递任务”区手动
+        # 打开开关后才把视窗带到前台。验证码页是例外（antibot 里
+        # 仍会置前，因为验证必须人眼看见）。
+        "show_delivery_browser": False,
+    },
     "throttle": {
         "daily_limit": 120,
         # 分平台日上限：单平台一天最多投这么多（Boss 建议 80），全局 daily_limit 仍是总天花板。
