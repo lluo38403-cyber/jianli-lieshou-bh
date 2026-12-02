@@ -40,7 +40,10 @@ export function derivePlatformLoginStates(
   const states: Partial<Record<PlatformId, PlatformLoginInfo>> = {}
   const bossUrl = tabUrl(result.boss_tab).toLowerCase()
   if (!isRecord(result.boss_tab)) {
-    states.boss = { status: 'unknown', checked_at: now, detail: '未发现已打开的 BOSS 直聘页面' }
+    // v58 图1：明说这是工作浏览器——用户在日常浏览器里登着 BOSS，
+    // 程序看不到（工作浏览器是专用配置目录）；以前只写“未发现已打开
+    // 的页面”，用户以为程序瞎了。
+    states.boss = { status: 'unknown', checked_at: now, detail: '工作浏览器里没看到已打开的 BOSS 直聘页面，日常浏览器里登着程序看不到' }
   } else if (isBossLoginUrl(bossUrl)) {
     states.boss = { status: 'logged_out', checked_at: now, detail: 'BOSS 直聘页面停在登录页' }
   } else {
@@ -61,7 +64,7 @@ export function derivePlatformLoginStates(
     const pageStatus = String(page.status || 'unknown')
     const message = String(page.message || '')
     if (!isRecord(result[tabKey])) {
-      states[platform] = { status: 'unknown', checked_at: now, detail: `未发现已打开的${display}页面` }
+      states[platform] = { status: 'unknown', checked_at: now, detail: `工作浏览器里没看到已打开的${display}页面，日常浏览器里登着程序看不到` }
     } else if (pageStatus === 'ready') {
       states[platform] = { status: 'logged_in', checked_at: now, detail: message || `已发现${display}搜索页，未发现登录墙` }
     } else if (pageStatus === 'login_required') {

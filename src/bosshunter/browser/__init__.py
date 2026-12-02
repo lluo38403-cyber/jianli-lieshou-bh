@@ -90,39 +90,18 @@ def find_liepin_tab() -> dict | None:
     return None
 
 
-def new_tab(url: str, background: bool = True, *, honor_show_browser: bool = True) -> str | None:
+def new_tab(url: str, background: bool = True) -> str | None:
     """Open a tab and return its target ID.
 
     v54：默认后台打开——投递/采集/监测的标签都不该抢前台；只有用户
     主动点的“去登录”才显式传 background=False。以前默认 False，
     任何一个漏传的调用点都会前台建标签、闪用户一下。
-    v57 图2/图3：任务开着“显示浏览器”时（set_show_browser(True)），
-    本想后台的调用翻成前台——工作窗口可见；本想前台的调用不受影响。
-    PDF 渲染这类不该受开关影响的调用传 honor_show_browser=False。
+    v58 图5：“显示浏览器”开关已删——后台调用永远后台，没有任何
+    开关能把它翻成前台；找工作、投递全程强制后台静默跑。
     """
     if not _ready(target_url=url):
         return None
-    if background and honor_show_browser and _SHOW_BROWSER_OVERRIDE:
-        background = False
     return _client().new_tab(url, background=background)
-
-
-# v57 图2/图3：找工作/投递任务的“显示浏览器”开关。默认关 = 全程后台
-# 静默跑；开 = 工作标签页建在前台、窗口可见。任务开始时由
-# web/tasks.py 按配置统一设置，任务结束时复位。开关只把“本想后台”
-# 的调用翻成前台，不会把“本想前台”的调用压回后台。
-_SHOW_BROWSER_OVERRIDE = False
-
-
-def set_show_browser(value: bool) -> None:
-    """设置当前任务是否显示工作浏览器窗口（v57 图2/图3）。"""
-    global _SHOW_BROWSER_OVERRIDE
-    _SHOW_BROWSER_OVERRIDE = bool(value)
-
-
-def get_show_browser() -> bool:
-    """当前任务是否要求显示工作浏览器窗口。"""
-    return _SHOW_BROWSER_OVERRIDE
 
 
 def minimize_work_browser() -> None:

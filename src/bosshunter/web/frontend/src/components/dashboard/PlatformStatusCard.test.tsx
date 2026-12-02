@@ -168,7 +168,7 @@ it('点了“去登录”成功后启动登录守望，带上后端复核过的�
 it('守望中等登录、丢页、等满时各显示一句话，不悄悄停下（v55 图1）', () => {
   const base = { platform: 'boss' as const, targetId: 't-9', startedAt: Date.now(), until: Date.now() + 600_000 }
   const { rerender } = render(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'waiting' }} />)
-  expect(screen.getByText(/正在等你在浏览器里登录BOSS 直聘/)).toBeTruthy()
+  expect(screen.getByText(/正在等你在工作浏览器里登录BOSS 直聘/)).toBeTruthy()
   rerender(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'tab_gone' }} />)
   expect(screen.getByText(/登录页不在工作浏览器里了/)).toBeTruthy()
   expect(screen.getByText('登录页不在工作浏览器里，点下面“去登录”重新打开。')).toBeTruthy()

@@ -31,7 +31,6 @@ from bosshunter.antibot import (
 from bosshunter.browser import (
     new_tab,
     minimize_tab,
-    activate_tab,
     close_tab,
     evaluate,
     click_at,
@@ -435,17 +434,17 @@ def _handle_greet_popup(
     return {"success": True, "action": "no_popup"}
 
 
-def _apply_browser_visibility(target_id: str, show_browser: bool) -> None:
-    """Show or hide the window holding this tab (v56 图2-3).
+def _minimize_tab_quietly(target_id: str) -> None:
+    """Minimize the window holding this tab (v58 图5).
 
-    开关开着：把窗口带到前台，用户能看着投；关着（默认）：立刻最小化，
-    投递全程后台静默跑。成败都不影响投递本身，失败静默跳过。
+    “显示浏览器”开关已删：找工作、投递全程强制后台静默跑，任何新开
+    的标签页（岗位页、聊天页、核验用的聊天列表页、站点自己新开的聊
+    天标签）一律就地最小化，绝不带到前台、绝不闪屏。成败都不影响投
+    递本身，失败静默跳过。验证码 hold 仍按 antibot 的规则置前（那是
+    唯一必须人眼看见的场景）。
     """
     try:
-        if show_browser:
-            activate_tab(target_id)
-        else:
-            minimize_tab(target_id)
+        minimize_tab(target_id)
     except Exception:
         pass
 
@@ -559,7 +558,6 @@ def _wait_for_chat_page(
     job: dict | None = None,
     excluded_target_ids: set[str] | None = None,
     log=None,
-    show_browser: bool = False,
 ) -> dict:
     """等聊天页打开；每次浏览器调用后都查停下，免得一次等几十分钟。
 
@@ -600,9 +598,9 @@ def _wait_for_chat_page(
                     and "/web/geek/chat" in candidate_url
                     and _chat_target_matches_job(candidate_id, job)
                 ):
-                    # v56 图2-3：站点自己新开的聊天标签会把窗口带到前台——
-                    # 开关关着就地把它最小化，别等认领后才处理；开着就留着给用户看。
-                    _apply_browser_visibility(candidate_id, show_browser)
+                    # v58 图5：站点自己新开的聊天标签会把窗口带到前台——
+                    # 就地把它最小化，别等认领后才处理。
+                    _minimize_tab_quietly(candidate_id)
                     return {"success": True, "target_id": candidate_id, "opened_new_tab": True}
                 if _stop_requested(stop_event):
                     close_tab(target_id)
@@ -628,16 +626,15 @@ def _click_chat_button(target_id: str, stop_event, attempts: int = 30) -> dict:
     return last_result
 
 
-def _adopt_chat_target(current_target_id: str, chat_ready: dict, show_browser: bool = False) -> str:
+def _adopt_chat_target(current_target_id: str, chat_ready: dict) -> str:
     """Switch to a matching chat tab and close the superseded job tab."""
     next_target_id = str(chat_ready.get("target_id") or current_target_id)
     if next_target_id != current_target_id:
         close_tab(current_target_id)
         # v54：站内自己开的聊天标签绕过了 /new 的最小化（建标签时没
-        # 人管它），认领后立刻处理它的窗口；v56：开关关着就最小化，
-        # 不让工作浏览器闪到前台，开着就带到前台给用户看。失败也不
-        # 影响投递，静默跳过。
-        _apply_browser_visibility(next_target_id, show_browser)
+        # 人管它），认领后立刻把它最小化，不让工作浏览器闪到前台。
+        # 失败也不影响投递，静默跳过。
+        _minimize_tab_quietly(next_target_id)
     return next_target_id
 
 
@@ -716,7 +713,6 @@ def _verify_greeting_in_chat_list(
     greeting: str,
     stop_event,
     attempts: int = 6,
-    show_browser: bool = False,
 ) -> bool:
     """Confirm an ambiguous send from the matching BOSS chat-list row.
 
@@ -734,8 +730,8 @@ def _verify_greeting_in_chat_list(
     if not target_id:
         return False
 
-    # v56 图2-3：核验用的聊天列表标签也按开关处理窗口。
-    _apply_browser_visibility(target_id, show_browser)
+    # v58 图5：核验用的聊天列表标签也立刻最小化，全程不闪屏。
+    _minimize_tab_quietly(target_id)
 
     try:
         wait_for_load(target_id, timeout=10, stop_event=stop_event)
@@ -1012,10 +1008,9 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
     if not target_id:
         return {"success": False, "error": "open_page_failed", "history_detail": "无法打开页面", "skip_backoff": True}, None
 
-    # v56 图2-3：岗位页一打开就按开关处理窗口——关着立刻最小化、
-    # 开着带到前台；别等站点新开聊天标签把窗口闪到前台才处理。
-    show_browser = bool(throttle_config.get("_show_delivery_browser", False))
-    _apply_browser_visibility(target_id, show_browser)
+    # v58 图5：岗位页一打开就立刻最小化——别等站点新开聊天标签把
+    # 窗口闪到前台才处理，全程后台静默跑。
+    _minimize_tab_quietly(target_id)
 
     if _stop_requested(stop_event):
         close_tab(target_id)
@@ -1103,10 +1098,9 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         job,
         excluded_target_ids=existing_target_ids,
         log=throttle_config.get("_workbench_log"),
-        show_browser=show_browser,
     )
     if chat_ready.get("success"):
-        target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
+        target_id = _adopt_chat_target(target_id, chat_ready)
     if chat_ready.get("error") == "stopped":
         return chat_ready, None
     # v57 图1：等聊天页时撞上“已沟通过”提示——这家公司已投过别的
@@ -1139,10 +1133,9 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 job,
                 excluded_target_ids=existing_target_ids,
                 log=throttle_config.get("_workbench_log"),
-                show_browser=show_browser,
             )
             if chat_ready.get("success"):
-                target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
+                target_id = _adopt_chat_target(target_id, chat_ready)
             if chat_ready.get("error") == "stopped":
                 return chat_ready, None
             # v57 图1：兜底重进后也撞上“已沟通过”提示——同样跳过，不重试。
@@ -1152,7 +1145,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
 
     if not chat_ready.get("success"):
         if contact_action == "first_contact_submitted":
-            if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
+            if _verify_greeting_in_chat_list(job, greeting, stop_event):
                 close_tab(target_id)
                 return {
                     "success": True,
@@ -1223,7 +1216,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                         "verified": True,
                         "first_contact": True,
                     }, None
-                if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
+                if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event):
                     close_tab(target_id)
                     return {
                         "success": True,
@@ -1237,7 +1230,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                     "history_detail": f"{label}曾出现但未稳定保留在会话中",
                     "skip_backoff": True,
                 }, target_id
-        if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
+        if not preset and _verify_greeting_in_chat_list(job, greeting, stop_event):
             close_tab(target_id)
             return {
                 "success": True,
@@ -1353,7 +1346,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             if _message_delivery_state(target_id, greeting) == "delivered":
                 close_tab(target_id)
                 return {"success": True, "verified": True}, None
-            if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
+            if _verify_greeting_in_chat_list(job, greeting, stop_event):
                 close_tab(target_id)
                 return {
                     "success": True,
@@ -1367,7 +1360,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 "skip_backoff": True,
             }, target_id
 
-    if _verify_greeting_in_chat_list(job, greeting, stop_event, show_browser=show_browser):
+    if _verify_greeting_in_chat_list(job, greeting, stop_event):
         close_tab(target_id)
         return {
             "success": True,
@@ -1485,13 +1478,9 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     # 防检测层要用的上下文：数据库连接（验证码 hold / 熔断）与面板日志。
     throttle_config["_db"] = db
     throttle_config["_workbench_log"] = config.get("_workbench_log")
-    # v56 图2-3：投递时是否显示浏览器视窗（配置 ui.show_delivery_browser，
-    # 默认关）。开关只管“看不看得到”：开着就把窗口带到前台，关着全程
-    # 最小化、后台静默跑；验证码 hold 仍按 antibot 的规则置前（那是
-    # 唯一必须人眼看见的场景）。
-    throttle_config["_show_delivery_browser"] = bool(
-        (config.get("ui") or {}).get("show_delivery_browser", False)
-    )
+    # v58 图5：“显示浏览器”开关已删，投递全程强制后台静默跑（各处新开
+    # 的标签页一律就地最小化）；验证码 hold 仍按 antibot 的规则置前
+    # （那是唯一必须人眼看见的场景）。
     try:
         access_guard.ensure_unlocked()
     except PlatformSafetyStop as exc:

@@ -427,7 +427,10 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     if (loginRefreshRef.current) return null
     const controller = new AbortController()
     loginRefreshRef.current = controller
-    const timer = window.setTimeout(() => controller.abort(), 15000)
+    // v58 图2：后端诊断并行化后单轮最坏约 8 秒，20 秒兜底够用了；
+    // 以前 15 秒，后端没连上时内部还要重跑一轮、两轮约 16 秒，
+    // 每次都掐断报“刷新超时”，登录态永远刷不出来。
+    const timer = window.setTimeout(() => controller.abort(), 20000)
     setPlatformLoginRefreshing(true)
     setPlatformLoginRefreshError('')
     loginRefreshErrorAtRef.current = null

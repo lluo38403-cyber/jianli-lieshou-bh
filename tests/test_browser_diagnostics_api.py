@@ -121,18 +121,22 @@ class BrowserDiagnosticsApiTests(_ServerTestBase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error_kind"], "connection_failed")
 
-    def test_post_retries_once_when_first_run_fails(self):
+    def test_post_runs_once_even_when_first_run_fails(self):
+        # v58 图2：以前没连上时内部整轮再试一次，两轮最坏约 16 秒，
+        # 前端 15 秒掐断报“刷新超时”；现在只跑一轮，没连上就直接把
+        # 原因返回，前端按 error_kind 指用户去点“去登录”。
         failing = _fake_diagnostics(
             chrome=False, discovered={"chrome": None, "edge": None}, error_kind="not_found"
         )
-        succeeding = _fake_diagnostics()
         with patch.object(
-            server, "run_browser_diagnostics", side_effect=[failing, succeeding]
+            server, "run_browser_diagnostics", return_value=failing
         ) as diagnostics:
             status, body = self._request("/api/browser/diagnostics", "POST")
         self.assertTrue(status.startswith("200"), body)
-        self.assertTrue(json.loads(body)["ok"])
-        self.assertEqual(diagnostics.call_count, 2)
+        payload = json.loads(body)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error_kind"], "not_found")
+        diagnostics.assert_called_once()
 
     def test_post_does_not_retry_when_first_run_succeeds(self):
         with patch.object(

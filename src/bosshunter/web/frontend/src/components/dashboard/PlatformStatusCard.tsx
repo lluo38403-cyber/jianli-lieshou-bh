@@ -116,7 +116,7 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
       ? `登录页不在工作浏览器里了（可能关掉了，或者开在了你自己的浏览器窗口）。点“去${PLATFORM_LABELS[loginWatch.platform]}登录”重新打开。`
       : loginWatch.phase === 'expired'
         ? `等了 10 分钟还没登上。在浏览器里登好后，点右上角“刷新”查一次。`
-        : `正在等你在浏览器里登录${PLATFORM_LABELS[loginWatch.platform]}…登好后这里会自动变已登录，不用点刷新。`
+        : `正在等你在工作浏览器里登录${PLATFORM_LABELS[loginWatch.platform]}…登好后这里会自动变已登录，不用点刷新。`
     : null
 
   return (

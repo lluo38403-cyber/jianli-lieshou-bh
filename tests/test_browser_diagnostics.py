@@ -221,6 +221,57 @@ class BrowserDiagnosticsTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertIn("端口已被非 BossHunter 服务占用", buffer.getvalue())
 
+    @patch("bosshunter.browser.diagnostics.evaluate")
+    @patch("bosshunter.browser.diagnostics.runtime_health")
+    @patch("bosshunter.browser.diagnostics.runtime_targets")
+    @patch("bosshunter.browser.diagnostics.ensure_runtime")
+    @patch("bosshunter.browser.diagnostics.check_node_available")
+    def test_platform_page_checks_run_in_parallel_not_serial(
+        self, check_node, ensure_runtime, runtime_targets, runtime_health, evaluate
+    ):
+        # v58 图1/图2：三平台页面检查串行时，每平台最多 3 个标签页 ×
+        # 每次 5 秒，单轮诊断最坏 45 秒，前端 15 秒掐断报“刷新超时”。
+        # 并行后三平台各等一次 0.5 秒检查，总耗时应远小于串行的 1.5 秒。
+        import time
+
+        from bosshunter.browser.diagnostics import run_browser_diagnostics
+
+        check_node.return_value = {"available": True, "version": "v22.1.0"}
+        ensure_runtime.return_value = True
+        runtime_health.return_value = {"runtime": "bosshunter", "browserName": "Google Chrome"}
+        runtime_targets.return_value = [
+            {"targetId": "1", "url": "https://www.zhipin.com/web/geek/job", "title": "BOSS直聘"},
+            {"targetId": "2", "url": "https://www.zhaopin.com/", "title": "智联"},
+            {"targetId": "3", "url": "https://www.51job.com/", "title": "前程无忧"},
+            {"targetId": "4", "url": "https://www.liepin.com/", "title": "猎聘"},
+        ]
+
+        def _slow_page_state(target_id, script, timeout=5):
+            time.sleep(0.5)
+            return {"status": "ready", "message": "已发现搜索框，未发现登录墙"}
+
+        evaluate.side_effect = _slow_page_state
+        started = time.monotonic()
+        result = run_browser_diagnostics({"browser": {"proxy_port": 3456}})
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(result["zhilian_page"]["status"], "ready")
+        self.assertEqual(result["job51_page"]["status"], "ready")
+        self.assertEqual(result["liepin_page"]["status"], "ready")
+        # 串行要 1.5 秒；并行约 0.5 秒。1.2 秒的上限留足机器抖动余量。
+        self.assertLess(elapsed, 1.2, f"三平台检查疑似串行执行，耗时 {elapsed:.2f}s")
+
+    @patch("bosshunter.browser.diagnostics.evaluate")
+    def test_page_inspection_waits_at_most_two_seconds(self, evaluate):
+        # v58 图2：单次页面检查最多等 2 秒（以前 5 秒），CDP 拥堵时宁可
+        # 报“检查失败”也别拖住整轮诊断。
+        from bosshunter.browser.diagnostics import _inspect_page
+
+        evaluate.return_value = {"status": "ready", "message": "ok"}
+        page = _inspect_page({"targetId": "1"}, "zhilian", "1")
+        self.assertEqual(page["status"], "ready")
+        self.assertEqual(evaluate.call_args.kwargs.get("timeout"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

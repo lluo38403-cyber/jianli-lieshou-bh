@@ -74,47 +74,34 @@ class ContinueChatPromptTests(unittest.TestCase):
 
 
 class BrowserVisibilityTests(unittest.TestCase):
-    def test_adopt_minimizes_when_switch_off(self):
+    # v58 图5：“显示浏览器”开关已删，投递全程强制后台静默跑：认领到
+    # 的聊天标签、岗位页、核验用的聊天列表页一律就地最小化，没有任何
+    # 开关能把它带到前台。
+
+    def test_adopt_always_minimizes(self):
         with patch("bosshunter.executor.sender.close_tab") as close_tab, \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab, \
-             patch("bosshunter.executor.sender.activate_tab") as activate_tab:
+             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab:
             target = _adopt_chat_target(
-                "job-target", {"target_id": "chat-target"}, show_browser=False
+                "job-target", {"target_id": "chat-target"}
             )
         self.assertEqual(target, "chat-target")
         close_tab.assert_called_once_with("job-target")
         minimize_tab.assert_called_once_with("chat-target")
-        activate_tab.assert_not_called()
-
-    def test_adopt_activates_when_switch_on(self):
-        with patch("bosshunter.executor.sender.close_tab"), \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab, \
-             patch("bosshunter.executor.sender.activate_tab") as activate_tab:
-            target = _adopt_chat_target(
-                "job-target", {"target_id": "chat-target"}, show_browser=True
-            )
-        self.assertEqual(target, "chat-target")
-        activate_tab.assert_called_once_with("chat-target")
-        minimize_tab.assert_not_called()
 
     def test_adopt_same_tab_touches_no_window(self):
         with patch("bosshunter.executor.sender.close_tab") as close_tab, \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab, \
-             patch("bosshunter.executor.sender.activate_tab") as activate_tab:
+             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab:
             target = _adopt_chat_target(
-                "job-target", {"target_id": "job-target"}, show_browser=False
+                "job-target", {"target_id": "job-target"}
             )
         self.assertEqual(target, "job-target")
         close_tab.assert_not_called()
         minimize_tab.assert_not_called()
-        activate_tab.assert_not_called()
 
-    def _run_send_once(self, show_browser):
+    def _run_send_once(self):
         job = _job("visibility-job")
         job["greeting"] = "您好，我对这个岗位很感兴趣。"
         throttle = {"browse_before_greet": False}
-        if show_browser is not None:
-            throttle["_show_delivery_browser"] = show_browser
         with patch("bosshunter.executor.sender.new_tab", return_value="job-target"), \
              patch("bosshunter.executor.sender.evaluate", return_value='{"success": true}'), \
              patch("bosshunter.executor.sender._click_chat_button", return_value={"success": True}), \
@@ -132,31 +119,18 @@ class BrowserVisibilityTests(unittest.TestCase):
              patch("bosshunter.executor.sender.click_at", return_value=True), \
              patch("bosshunter.executor.sender.close_tab"), \
              patch("bosshunter.executor.sender.minimize_tab") as minimize_tab, \
-             patch("bosshunter.executor.sender.activate_tab") as activate_tab, \
              patch("bosshunter.executor.sender.time.sleep"):
             result, target_id = _send_greeting_once(
                 job, "您好，我对这个岗位很感兴趣。", throttle
             )
         self.assertTrue(result["verified"])
         self.assertIsNone(target_id)
-        return minimize_tab, activate_tab
+        return minimize_tab
 
-    def test_send_minimizes_window_when_switch_off(self):
-        minimize_tab, activate_tab = self._run_send_once(False)
-        activate_tab.assert_not_called()
+    def test_send_always_minimizes_window(self):
+        minimize_tab = self._run_send_once()
         minimized = [call.args[0] for call in minimize_tab.call_args_list]
         self.assertEqual(minimized, ["job-target", "chat-target"])
-
-    def test_send_activates_window_when_switch_on(self):
-        minimize_tab, activate_tab = self._run_send_once(True)
-        minimize_tab.assert_not_called()
-        activated = [call.args[0] for call in activate_tab.call_args_list]
-        self.assertEqual(activated, ["job-target", "chat-target"])
-
-    def test_send_minimizes_window_when_flag_missing(self):
-        minimize_tab, activate_tab = self._run_send_once(None)
-        activate_tab.assert_not_called()
-        self.assertTrue(minimize_tab.called)
 
     def test_wait_for_chat_page_minimizes_new_chat_tab(self):
         with patch(
@@ -172,57 +146,17 @@ class BrowserVisibilityTests(unittest.TestCase):
         ), patch(
             "bosshunter.executor.sender.minimize_tab"
         ) as minimize_tab, patch(
-            "bosshunter.executor.sender.activate_tab"
-        ) as activate_tab, patch(
             "bosshunter.executor.sender._sleep_or_stop", return_value=False
         ), patch(
             "bosshunter.executor.sender._stop_requested", return_value=False
         ):
             result = _wait_for_chat_page(
                 "job-target", None, attempts=3,
-                job=_job("wait-job"), show_browser=False,
+                job=_job("wait-job"),
             )
         self.assertTrue(result["success"])
         self.assertTrue(result["opened_new_tab"])
         minimize_tab.assert_called_once_with("chat-target")
-        activate_tab.assert_not_called()
-
-
-class SendGreetingsFlagTests(unittest.TestCase):
-    def _run_with_flag(self, show_browser):
-        job = _job("flag-job")
-        job["greeting"] = "您好，我对这个岗位很感兴趣。"
-        with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "bosshunter.db"
-            db = get_db(db_path)
-            try:
-                insert_job(db, job)
-                update_job_status(db, job["id"], "ready")
-                update_job_greeting(db, job["id"], job["greeting"])
-            finally:
-                db.close()
-            captured: dict = {}
-
-            def capture_dispatch(sent_job, greeting, throttle_config):
-                captured.update(throttle_config)
-                return {"success": True}, None
-
-            config: dict = {"throttle": {"daily_limit": 10}}
-            if show_browser is not None:
-                config["ui"] = {"show_delivery_browser": show_browser}
-            with patch("bosshunter.db.DB_PATH", db_path), \
-                 patch("bosshunter.executor.sender._dispatch_send", side_effect=capture_dispatch):
-                sent = send_greetings(config, force=True)
-            self.assertEqual(sent, 1)
-            return captured
-
-    def test_flag_on_reaches_dispatch(self):
-        captured = self._run_with_flag(True)
-        self.assertIs(captured.get("_show_delivery_browser"), True)
-
-    def test_flag_defaults_off_when_ui_missing(self):
-        captured = self._run_with_flag(None)
-        self.assertIs(captured.get("_show_delivery_browser"), False)
 
 
 class PausedReasonTests(unittest.TestCase):
@@ -337,7 +271,7 @@ class SameCompanySkipTests(unittest.TestCase):
     def test_send_once_short_circuits_on_continue_prompt(self):
         job = _job("prompt-skip-job")
         job["greeting"] = "您好，我对这个岗位很感兴趣。"
-        throttle = {"browse_before_greet": False, "_show_delivery_browser": False}
+        throttle = {"browse_before_greet": False}
         skip_result = {
             "success": False,
             "error": "same_company_already_greeted",
@@ -361,16 +295,12 @@ class SameCompanySkipTests(unittest.TestCase):
 
 
 class ShowBrowserConfigTests(unittest.TestCase):
-    def test_default_is_off(self):
+    # v58 图5：开关已删，默认配置里不再有 show_delivery_browser；
+    # 旧配置文件里残留这个键也不再起作用（没有任何代码再读它）。
+    def test_default_has_no_show_browser_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = load_config(Path(tmp) / "config.yaml")
-        self.assertIs(config["ui"]["show_delivery_browser"], False)
-
-    def test_on_round_trips_through_save_load(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.yaml"
-            save_config({"ui": {"show_delivery_browser": True}}, path)
-            self.assertIs(load_config(path)["ui"]["show_delivery_browser"], True)
+        self.assertNotIn("show_delivery_browser", config.get("ui") or {})
 
 
 if __name__ == "__main__":

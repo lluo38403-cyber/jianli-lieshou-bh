@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +165,13 @@ _PLATFORM_DISPLAY_NAMES = {"zhilian": "智联", "51job": "前程无忧", "liepin
 
 
 def _inspect_page(target: dict[str, Any] | None, platform: str, script: str) -> dict[str, str]:
-    """Inspect only the visible DOM state of an existing tab (no new page)."""
+    """Inspect only the visible DOM state of an existing tab (no new page).
+
+    v58 图1/图2：单次检查最多等 2 秒——以前是 5 秒，三平台串行、
+    每平台最多查 3 个标签页，单轮诊断最坏要 45 秒，前端 15 秒就
+    掐断报“刷新超时”，登录态永远刷不出来。2 秒够一个小 DOM 脚本
+    跑完；CDP 拥堵时宁可报“检查失败”也别拖住整轮诊断。
+    """
     display = _PLATFORM_DISPLAY_NAMES.get(platform, platform)
     if not isinstance(target, dict):
         return {"status": "missing", "message": f"未发现{display}招聘页面"}
@@ -172,7 +179,7 @@ def _inspect_page(target: dict[str, Any] | None, platform: str, script: str) -> 
     if not target_id:
         return {"status": "unknown", "message": f"{display}页面缺少可检查的标签页标识"}
     try:
-        raw = evaluate(target_id, script, timeout=5)
+        raw = evaluate(target_id, script, timeout=2)
     except Exception:
         return {"status": "unknown", "message": f"{display}页面状态检查失败，请重新检查浏览器连接"}
 
@@ -418,23 +425,38 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None, allow_launch: 
     # 只读本轮已取到的 targets，不再为找标签页触发新的 ensure_runtime。
     # 同站多个标签页时按登录态取最好的那一页（v37②b），不是第一个。
     boss_tab = _pick_boss_tab(targets) if runtime_ready else None
-    zhilian_tab, zhilian_page = (
-        _pick_best_platform_tab(targets, "zhaopin.com", inspect_zhilian_page)
-        if runtime_ready
-        else (None, None)
-    )
-    # 51job / 猎聘：复用已取到的 targets 找标签页，只读已打开页面的 DOM，
-    # 不新开页面、不触发额外请求。
-    job51_tab, job51_page = (
-        _pick_best_platform_tab(targets, "51job.com", inspect_51job_page)
-        if runtime_ready
-        else (None, None)
-    )
-    liepin_tab, liepin_page = (
-        _pick_best_platform_tab(targets, "liepin.com", inspect_liepin_page)
-        if runtime_ready
-        else (None, None)
-    )
+    # v58 图1/图2：三平台的页面检查并行跑——以前串行，每平台最多
+    # 3 个标签页 × 每次 5 秒，单轮诊断最坏 45 秒，前端 15 秒掐断就
+    # 报“刷新超时”，登录态永远停在“还没查过”。并行后最坏约 6 秒
+    # （单平台 3 页 × 2 秒），加前面取 targets 的时间也在前端 15 秒
+    # 兜底内；某平台检查抛错只影响它自己，不拖垮整轮诊断。
+    if runtime_ready:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            zhilian_future = pool.submit(
+                _pick_best_platform_tab, targets, "zhaopin.com", inspect_zhilian_page
+            )
+            job51_future = pool.submit(
+                _pick_best_platform_tab, targets, "51job.com", inspect_51job_page
+            )
+            liepin_future = pool.submit(
+                _pick_best_platform_tab, targets, "liepin.com", inspect_liepin_page
+            )
+            try:
+                zhilian_tab, zhilian_page = zhilian_future.result()
+            except Exception:
+                zhilian_tab, zhilian_page = None, {"status": "unknown", "message": "智联页面状态检查失败，请重新检查浏览器连接"}
+            try:
+                job51_tab, job51_page = job51_future.result()
+            except Exception:
+                job51_tab, job51_page = None, {"status": "unknown", "message": "前程无忧页面状态检查失败，请重新检查浏览器连接"}
+            try:
+                liepin_tab, liepin_page = liepin_future.result()
+            except Exception:
+                liepin_tab, liepin_page = None, {"status": "unknown", "message": "猎聘页面状态检查失败，请重新检查浏览器连接"}
+    else:
+        zhilian_tab, zhilian_page = None, None
+        job51_tab, job51_page = None, None
+        liepin_tab, liepin_page = None, None
     browser_product, browser_name = _browser_identity(health)
     discovered = discover_browsers(config)
     selected = resolve_browser_executable(config)

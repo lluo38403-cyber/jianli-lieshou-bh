@@ -920,7 +920,7 @@ def _render_png_via_cdp(html_content: str, output_path: Path) -> bool:
     target_id = None
     try:
         temp_html.write_text(html_content, encoding="utf-8")
-        target_id = new_tab(temp_html.as_uri(), background=True, honor_show_browser=False)
+        target_id = new_tab(temp_html.as_uri(), background=True)
         if not target_id:
             return False
         time.sleep(2)
@@ -975,7 +975,7 @@ def _render_pdf_via_cdp(html_content: str, output_path: Path, stop_event=None) -
         for attempt in range(2):
             target_id = None
             try:
-                target_id = new_tab(file_url, background=True, honor_show_browser=False)
+                target_id = new_tab(file_url, background=True)
                 if target_id and wait_for_load(target_id, timeout=10, stop_event=stop_event):
                     _balance_pdf_pages(target_id)
                     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -71,6 +71,10 @@ describe('derivePlatformLoginStates', () => {
     expect(states?.['51job']?.status).toBe('unknown')
     expect(states?.liepin?.status).toBe('unknown')
     expect(states?.zhilian?.detail).toBe('智联页面受到拦截')
+    // v58 图1：没看到标签页时明说这是工作浏览器——日常浏览器里登着
+    // 程序看不到，用户才知道该去哪儿登录。
+    expect(states?.boss?.detail).toBe('工作浏览器里没看到已打开的 BOSS 直聘页面，日常浏览器里登着程序看不到')
+    expect(states?.['51job']?.detail).toBe('工作浏览器里没看到已打开的前程无忧页面，日常浏览器里登着程序看不到')
   })
 
   it('returns null when the browser is not connected, so the old values stay', () => {

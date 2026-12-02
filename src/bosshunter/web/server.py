@@ -705,6 +705,43 @@ def _record_score_progress(task: WorkbenchTask, state: dict) -> None:
 	)
 
 
+def _check_hr_replies_once(task: WorkbenchTask, config: dict) -> None:
+	"""采集结束后顺带查一次 HR 回复（只检测、不自动回、不跟进）。
+
+	v58 图3/图4：找工作任务进行中 HR 回了，程序一直没提醒——以前
+	查回复只在监测任务里跑，全流程要等投递完再等 10 分钟冷却才跑
+	第一轮，单独找工作任务里根本不查。采集一结束就查一次，查到的
+	写进 history（hr_reply_detected），投递跟进页“等你处理”里立刻
+	就能看到；自动回复/跟进还是监测任务的事，这里不碰。没有已投出
+	的跟进岗位时不查；查失败只记日志，绝不让采集任务因此失败。
+	"""
+	if task.stop_requested.is_set():
+		return
+	try:
+		db = _get_web_db()
+		try:
+			tracked = 0
+			for status in ("sent", "replied", "resume_sent", "follow_up_sent", "needs_resume"):
+				tracked += len(get_jobs_by_status(db, status))
+		finally:
+			db.close()
+	except Exception:
+		return
+	if not tracked:
+		return
+	try:
+		from bosshunter.executor.monitor import check_replies
+		reply_config = dict(config)
+		reply_config["_workbench_stop_event"] = task.stop_requested
+		found = check_replies(reply_config)
+		if found:
+			_log(task, f"查到 {len(found)} 条 HR 新回复，已写进投递跟进的“等你处理”")
+		else:
+			_log(task, "刚查过 HR 回复，暂无新的")
+	except Exception as exc:
+		_log(task, f"查 HR 回复没成（不影响采集结果）：{exc}")
+
+
 def _execute_collect(task: WorkbenchTask, config: dict) -> None:
 	_set_task_phase(task, "collecting")
 	_log(task, "开始采集岗位")
@@ -776,6 +813,7 @@ def _execute_collect(task: WorkbenchTask, config: dict) -> None:
 	_log(task, f"本轮采集完成：新增 {len(result.get('collected_job_ids', []))}，状态 {result.get('status', 'completed')}")
 	if task.stop_requested.is_set():
 		return
+	_check_hr_replies_once(task, config)
 
 
 def _stop_or_log_boss_collection_reason(task: WorkbenchTask, stop_reason: str) -> None:
@@ -992,11 +1030,52 @@ def _release_monitor_deliveries(task: WorkbenchTask, job_ids: list[str]) -> None
 				in_flight_ids.discard(str(job_id))
 
 
+def _run_one_monitor_cycle(task: WorkbenchTask, config: dict, monitor_config: dict, interval_min: int) -> bool:
+	"""监测一轮：先投监测期间新增的岗位，再查一轮 HR 回复。
+
+	返回 True 表示任务该结束了（用户点了停 / 监测因风险信号停下），
+	调用方直接 return；返回 False 表示可以继续等下一轮。
+	v58 图3/图4：以前这轮只在 _execute_monitor 的循环里跑，全流程
+	要等投递完再等 10 分钟冷却才跑第一轮，找工作任务里 HR 回了也
+	没人查；现在抽出来，全流程先跑一轮再冷却，单独监测照旧循环。
+	"""
+	from bosshunter.executor.monitor import monitor_and_send_resumes
+
+	for batch in _take_monitor_deliveries(task):
+		deliver_config = dict(config)
+		deliver_config["_workbench_job_ids"] = batch.get("job_ids", [])
+		if batch.get("direct_send"):
+			deliver_config["_workbench_skip_greeting"] = True
+		_log(task, f"处理监测期间新增的 {len(deliver_config['_workbench_job_ids'])} 个投递岗位")
+		_execute_deliver(task, deliver_config)
+		_release_monitor_deliveries(task, batch.get("job_ids", []))
+		if task.stop_requested.is_set():
+			return True
+	_log(task, "执行一轮监测")
+	summary = monitor_and_send_resumes(monitor_config)
+	if task.stop_requested.is_set():
+		return True
+	stop_reason = summary.get("stop_reason")
+	if stop_reason:
+		reason_labels = {
+			"captcha": "验证码",
+			"rate_limit": "频率限制",
+			"blocked": "账号或请求被拦截",
+			"consecutive_page_failures": "连续页面失败",
+			"daily_platform_page_limit": "单日平台页面访问上限",
+			"persistent_risk_lock": "平台安全锁冷却",
+		}
+		reason = f"监测已安全停止：检测到{reason_labels.get(stop_reason, '风险信号')}"
+		task.stop_reason = reason
+		task.stop_requested.set()
+		_log(task, reason)
+		return True
+	_log(task, f"本轮监测完成，{interval_min:g} 分钟后再次检查")
+	return False
+
+
 def _execute_monitor(task: WorkbenchTask, config: dict, *, initial_cooldown: bool = False) -> None:
-	from bosshunter.executor.monitor import (
-		get_effective_monitor_interval_minutes,
-		monitor_and_send_resumes,
-	)
+	from bosshunter.executor.monitor import get_effective_monitor_interval_minutes
 	_set_task_phase(task, "monitoring")
 	if _stop_for_active_platform_lock(task):
 		return
@@ -1014,39 +1093,18 @@ def _execute_monitor(task: WorkbenchTask, config: dict, *, initial_cooldown: boo
 	wakeup_event = task.context.setdefault("monitor_wakeup_event", Event())
 	task.context["monitoring"] = True
 	try:
-		if initial_cooldown and wait_for_initial_monitor_cooldown(task, config, _log):
-			return
+		# v58 图3/图4：全流程的首次监测立即跑一轮——投递刚结束也可能
+		# 已有老岗位的 HR 回复在等（图3 那条 16:12 的回复就是），以前
+		# 先等 10 分钟冷却，老回复要等半天才出现在“等你处理”里。
+		# 跑完第一轮再冷却，之后按间隔轮询；单独监测没有冷却，照旧。
+		if initial_cooldown:
+			if _run_one_monitor_cycle(task, config, monitor_config, interval_min):
+				return
+			if wait_for_initial_monitor_cooldown(task, config, _log):
+				return
 		while not task.stop_requested.is_set():
-			for batch in _take_monitor_deliveries(task):
-				deliver_config = dict(config)
-				deliver_config["_workbench_job_ids"] = batch.get("job_ids", [])
-				if batch.get("direct_send"):
-					deliver_config["_workbench_skip_greeting"] = True
-				_log(task, f"处理监测期间新增的 {len(deliver_config['_workbench_job_ids'])} 个投递岗位")
-				_execute_deliver(task, deliver_config)
-				_release_monitor_deliveries(task, batch.get("job_ids", []))
-				if task.stop_requested.is_set():
-					return
-			_log(task, "执行一轮监测")
-			summary = monitor_and_send_resumes(monitor_config)
-			if task.stop_requested.is_set():
+			if _run_one_monitor_cycle(task, config, monitor_config, interval_min):
 				return
-			stop_reason = summary.get("stop_reason")
-			if stop_reason:
-				reason_labels = {
-					"captcha": "验证码",
-					"rate_limit": "频率限制",
-					"blocked": "账号或请求被拦截",
-					"consecutive_page_failures": "连续页面失败",
-					"daily_platform_page_limit": "单日平台页面访问上限",
-					"persistent_risk_lock": "平台安全锁冷却",
-				}
-				reason = f"监测已安全停止：检测到{reason_labels.get(stop_reason, '风险信号')}"
-				task.stop_reason = reason
-				task.stop_requested.set()
-				_log(task, reason)
-				return
-			_log(task, f"本轮监测完成，{interval_min:g} 分钟后再次检查")
 			wakeup_event.wait(interval_sec)
 			wakeup_event.clear()
 	finally:
@@ -2806,16 +2864,18 @@ def _persist_diagnostics_login_states(config: dict, payload: dict) -> None:
 
 @app.route("/api/browser/diagnostics", method="POST")
 def api_browser_diagnostics_refresh():
-	"""重新执行一次诊断；第一次没连上浏览器时内部再试一次。
+	"""重新执行一次诊断。
 
 	只做检测，不拉起浏览器（“检查一下能不能跑”也是检测，不是启动）：
 	拉起只走“去登录”（POST /api/browser/open）或任务启动。
+	v58 图2：以前没连上时内部整轮再试一次——两轮最坏约 16 秒，
+	前端 15 秒就掐断报“刷新超时”，重试除了拖时间什么都没换来。
+	现在只跑一轮（并行检查后最坏约 8 秒），没连上就直接把原因
+	和下一步返回，前端按 error_kind 指用户去点“去登录”。
 	"""
 	try:
 		config = load_config(CONFIG_PATH)
 		payload = _browser_diagnostics_payload(config, allow_launch=False)
-		if not payload["ok"]:
-			payload = _browser_diagnostics_payload(config, allow_launch=False)
 		_persist_diagnostics_login_states(config, payload)
 		return _json_response(payload)
 	except Exception as e:

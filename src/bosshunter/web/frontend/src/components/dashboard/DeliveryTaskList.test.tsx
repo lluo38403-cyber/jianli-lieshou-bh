@@ -40,8 +40,6 @@ function renderList(
     onStop?: (taskId: string) => void
     onForceStop?: () => void
     forceStopVisible?: boolean
-    showBrowser?: boolean
-    onShowBrowserChange?: (value: boolean) => void
   } = {},
 ) {
   return render(
@@ -237,17 +235,9 @@ describe('DeliveryTaskList', () => {
     expect(screen.queryByRole('button', { name: '停下' })).toBeNull()
   })
 
-  it('shows the show-browser switch off by default and reports toggles (v56 图2-3)', () => {
-    const onShowBrowserChange = vi.fn()
-    renderList([buildTask({})], [], { showBrowser: false, onShowBrowserChange })
-    const toggle = screen.getByRole('switch', { name: '显示浏览器' })
-    expect(toggle.getAttribute('aria-checked')).toBe('false')
-    fireEvent.click(toggle)
-    expect(onShowBrowserChange).toHaveBeenCalledWith(true)
-  })
-
-  it('shows the show-browser switch on when the config has it on (v56 图2-3)', () => {
-    renderList([buildTask({})], [], { showBrowser: true, onShowBrowserChange: vi.fn() })
-    expect(screen.getByRole('switch', { name: '显示浏览器' }).getAttribute('aria-checked')).toBe('true')
+  it('says delivery always runs silently in the background (v58 图5)', () => {
+    renderList([buildTask({})], [])
+    expect(screen.getByText('全程后台静默运行，不会弹出浏览器窗口。')).toBeTruthy()
+    expect(screen.queryByRole('switch', { name: '显示浏览器' })).toBeNull()
   })
 })
