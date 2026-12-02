@@ -133,7 +133,10 @@ export function UpdateModal({ update, manualCheckSignal = 0, onOpenChange }: Upd
       <p className="mt-1 text-sm text-foreground">
         现在是 v{currentVersion || '…'}，最新是 v{info.version}
       </p>
-      <p className="mt-1 line-clamp-3 text-sm text-muted">
+      {/* v57 图1：更新说明以前硬夹在 3 行里，写长了底部直接截断、看不全。
+        弹窗正文区本来就能上下滚动（外面是 flex-1 overflow-y-auto），
+        说明全文换行显示，太长了就滚着看。 */}
+      <p className="mt-1 text-sm text-muted">
         {formatUpdateNotes(info.notes)}
         {sizeText ? `大概 ${sizeText}，` : ''}不用重新下载，点一下就能换上。
       </p>

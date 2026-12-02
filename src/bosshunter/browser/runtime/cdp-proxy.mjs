@@ -367,29 +367,17 @@ async function ensureSession(targetId) {
   throw lastError;
 }
 
-// v44: 后台标签页的窗口归属。面板是 --app 独立窗口、挂不了标签页，
-// 全新启动后第一次投递/采集，后台标签会迫使 Chrome 新开一个普通窗口
-// 顶到用户面前（“怎么打开我的浏览器了”）。windowIdsOfPages 记下建
-// 标签前的已有窗口；minimizeWindowIfNew 只把这次新建出来的窗口最小化，
-// 已有窗口里的后台标签不动，不抢用户正在看的窗口。任何一步失败都静默
-// 跳过，绝不影响建标签本身。
-async function windowIdsOfPages() {
-  const resp = await sendCDP('Target.getTargets');
-  const targets = (resp.result?.targetInfos || []).filter((t) => t.type === 'page');
-  const ids = new Set();
-  for (const target of targets) {
-    try {
-      const win = await sendCDP('Browser.getWindowForTarget', { targetId: target.targetId });
-      if (win.result?.windowId) ids.add(win.result.windowId);
-    } catch {}
-  }
-  return ids;
-}
-
-async function minimizeWindowIfNew(targetId, knownWindows) {
+// v57：后台标签页的窗口一律最小化。v44 只最小化“新建”的窗口、
+// 已有窗口里的后台标签不动——但 Target.createTarget 本身会把已有
+// 窗口顶到前台闪一下（图2/图3 的闪现就是这么来的）。“显示浏览器”
+// 开关是用户明确的控制：关着就是不想看，建标签时窗口闪一下也不行；
+// 开着的任务根本不走 background=1。所以后台标签不管落在新窗口还
+// 是已有窗口，建完立刻最小化一次、绑完会话再复核一次。任何一步失
+// 败都静默跳过，绝不影响建标签本身。
+async function minimizeTargetWindow(targetId) {
   const win = await sendCDP('Browser.getWindowForTarget', { targetId });
   const windowId = win.result?.windowId;
-  if (!windowId || knownWindows.has(windowId)) return;
+  if (!windowId) return;
   await sendCDP('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
 }
 
@@ -449,22 +437,16 @@ const server = http.createServer(async (req, res) => {
     } else if (pathname === '/new') {
       const targetUrl = q.url || 'about:blank';
       const background = q.background === '1' || q.background === 'true';
-      // 后台标签页：先记下已有窗口（见 windowIdsOfPages 的注释）。
-      let knownWindows = null;
-      if (background) {
-        try {
-          knownWindows = await windowIdsOfPages();
-        } catch {}
-      }
       const resp = await sendCDP('Target.createTarget', { url: targetUrl, background });
       const targetId = resp.result.targetId;
-      // v54：最小化必须紧跟建标签——以前先绑会话（新建标签可能要等
+      // v54/v57：最小化必须紧跟建标签——以前先绑会话（新建标签可能要等
       // 约 1 秒才能 attach）再最小化，窗口已经在前台闪过了。现在建完
-      // 立刻最小化一次，绑完会话再复核一次；任何一步失败都静默跳过，
-      // 绝不影响建标签本身。
-      if (background && knownWindows) {
+      // 立刻最小化一次，绑完会话再复核一次；v57 起不分新窗口还是已有
+      // 窗口，后台标签一律最小化（见 minimizeTargetWindow 的注释）。
+      // 任何一步失败都静默跳过，绝不影响建标签本身。
+      if (background) {
         try {
-          await minimizeWindowIfNew(targetId, knownWindows);
+          await minimizeTargetWindow(targetId);
         } catch {}
       }
       // Bind the CDP session eagerly (including about:blank tabs) so a later
@@ -472,9 +454,9 @@ const server = http.createServer(async (req, res) => {
       try {
         await ensureSession(targetId);
       } catch {}
-      if (background && knownWindows) {
+      if (background) {
         try {
-          await minimizeWindowIfNew(targetId, knownWindows);
+          await minimizeTargetWindow(targetId);
         } catch {}
       }
       sendJson(res, { targetId });

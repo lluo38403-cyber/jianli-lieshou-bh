@@ -5224,7 +5224,9 @@ class WebApiRouteTests(unittest.TestCase):
             db_path = base_dir / "data" / "bosshunter.db"
             db = get_db(db_path)
             for index, job_id in enumerate(["first", "next", "review-only"]):
-                insert_job(db, _job(job_id))
+                # v57 图1：同公司不同岗位默认跳过——这组要发 first 和 next
+                # 两条，三条岗位必须来自不同公司，否则 next 会被跳过。
+                insert_job(db, {**_job(job_id), "company": f"公司-{job_id}"})
                 update_job_greeting(db, job_id, "原文" + job_id)
                 update_job_status(db, job_id, "ready")
                 update_job_score(db, job_id, 90 - index, "test")

@@ -80,8 +80,14 @@ export function DeliveryTaskList({
   showBrowser?: boolean
   onShowBrowserChange?: (value: boolean) => void
 }) {
+  // v57 图7：新任务开始后，之前已结束的任务不再留在这儿——列表里只
+  // 留正在跑的（两个同时跑的都留）和最新一个刚结束的。tasks 是按开
+  // 始时间倒序来的：一个已结束任务前面还有别的投递任务，说明它已经
+  // 被更新的任务盖过去了，就藏起来；排在最前面的那个已结束任务还留
+  // 着，用户刚投完回来能看到结果。中途停下/失败的本来就藏（见下）。
   const deliveryTasks = tasks
     .filter(task => DELIVERY_MODES.has(task.mode) && !HIDDEN_TASK_STATUSES.has(task.status))
+    .filter((task, index, list) => task.status !== 'completed' || !list.slice(0, index).some(other => DELIVERY_MODES.has(other.mode)))
     .slice(0, 5)
   const runningCount = deliveryTasks.filter(task => task.status === 'running').length
   const deliveryRunning = deliveryTasks.some(task => task.status === 'running')
@@ -95,10 +101,10 @@ export function DeliveryTaskList({
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-base font-black">投递任务</h3>
-          <p className="mt-1 text-xs text-muted">正在投、刚投完的任务都在这儿；中途停下的任务已经结束，不会留在这儿。已经投出去的岗位在下面“已投出的岗位”里。</p>
+          <p className="mt-1 text-xs text-muted">正在投、刚投完的任务都在这儿；开始新任务后，之前已结束的任务就不再显示；中途停下的任务已经结束，不会留在这儿。已经投出去的岗位在下面“已投出的岗位”里。</p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-xs font-bold text-muted" title="开着投递时显示浏览器窗口，关着后台静默跑">
+          <label className="flex items-center gap-2 text-xs font-bold text-muted" title="开着找工作和投递时显示浏览器窗口，关着后台静默跑">
             显示浏览器
             <Switch aria-label="显示浏览器" checked={showBrowser} onChange={value => onShowBrowserChange?.(value)} />
           </label>

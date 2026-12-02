@@ -436,6 +436,7 @@ describe('UpdateProvider keeps one download state across pages', () => {
       <div>
         <span data-testid={`${label}-phase`}>{update.phase}</span>
         <span data-testid={`${label}-progress`}>{update.progress}</span>
+        <span data-testid={`${label}-version`}>{update.info?.version ?? ''}</span>
         <button data-testid={`${label}-start`} onClick={() => void update.start()}>开始下载</button>
       </div>
     )
@@ -487,6 +488,13 @@ describe('UpdateProvider keeps one download state across pages', () => {
       </UpdateProvider>,
     )
     await waitFor(() => expect(screen.getByTestId('a-phase').textContent).toBe('idle'), { timeout: 5000 })
+    // v57：点“开始下载”之前必须等新版信息查回来——start() 里 info
+    // 为空会直接 return（生产环境点更新的按钮只在有新版信息时才出现，
+    // 不会撞上；这里的 Probe 按钮没有这层门）。以前只等了 phase 是
+    // idle（初始值就是 idle，没等到任何东西），机器一慢、check() 还
+    // 没回来就点了，下载永远开始不了，5 秒后 waitFor 超时。断言本身
+    // 一个字没动，只补了前置条件的等待。
+    await waitFor(() => expect(screen.getByTestId('a-version').textContent).toBe('1.0.2'), { timeout: 5000 })
     // 首页点开始下载：另一个页面实例立刻看到同一份下载中状态。
     fireEvent.click(screen.getByTestId('a-start'))
     await waitFor(() => expect(screen.getByTestId('b-phase').textContent).toBe('downloading'), { timeout: 5000 })

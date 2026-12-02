@@ -621,7 +621,11 @@ class CollectionOrchestrator:
         errors = any(r.status in {"blocked", "failed"} for r in platform_results)
         shortages = any(r.status == "completed_with_shortage" for r in platform_results)
         outcome = "stopped" if stopped else "completed_with_errors" if errors else "completed_with_shortage" if shortages else "completed"
-        if options["auto_score"] and unique_new_ids and not stopped and not errors and not any(r.reason_code == "timing_gap" for r in platform_results):
+        # v57 图5：一个平台被拦（登录墙/限流）不该取消其他平台新岗位的
+        # 打分——以前 `not errors` 让整个打分一步全跳，图5 里 3 个新岗位
+        # 明明开关开着却一个都没打分，就是这个门。被拦的平台照旧记在
+        # outcome 里，不影响别的平台。
+        if options["auto_score"] and unique_new_ids and not stopped and not any(r.reason_code == "timing_gap" for r in platform_results):
             try:
                 self._emit_scoring(states, unique_new_ids)
                 from bosshunter.ai.scorer import score_jobs
@@ -629,6 +633,10 @@ class CollectionOrchestrator:
                 score_config = dict(self.config)
                 score_config["_workbench_stop_event"] = self.stop_event
                 score_jobs(score_config, scope="selected", job_ids=unique_new_ids, limit=None, force_rescore=False)
+                if errors:
+                    log = self.config.get("_workbench_log")
+                    if callable(log):
+                        log("部分平台采集失败，但其余平台的新岗位仍按自动打分执行")
             except Exception as exc:
                 outcome = "completed_with_errors"
                 self._persist(states, unique_new_ids, "", error=f"自动评分失败：{str(exc)[:500]}")

@@ -1,5 +1,6 @@
 """Sender module - Auto-send greetings with throttle control."""
 
+import re
 import time
 from bosshunter.employment import internship_rejection
 from contextlib import nullcontext
@@ -449,15 +450,49 @@ def _apply_browser_visibility(target_id: str, show_browser: bool) -> None:
         pass
 
 
+SAME_COMPANY_ALREADY_GREETED = "same_company_already_greeted"
+
+
+def _normalize_company_name(value: object) -> str:
+    """公司名归一化：去空白、去大小写差异，供同公司比对用。"""
+    return re.sub(r"\s+", "", str(value or "")).strip().casefold()
+
+
+def _find_same_company_sent_job(db, job: dict) -> dict | None:
+    """查这家公司是不是已经投过别的岗位。
+
+    认两类证据：岗位状态已是 sent，或 history 里有 sent 记录（状态
+    可能被人工改过）。返回已投过的那条岗位（公司｜职位），没投过返
+    回 None。同一岗位本身不算（id 不同才算“别的岗位”）。
+    """
+    company = _normalize_company_name(job.get("company"))
+    if not company:
+        return None
+    rows = db.execute(
+        """
+        SELECT DISTINCT j.id, j.company, j.title FROM jobs j
+        LEFT JOIN history h ON h.job_id = j.id AND h.action = 'sent'
+        WHERE j.deleted_at IS NULL AND (j.status = 'sent' OR h.id IS NOT NULL)
+        """
+    ).fetchall()
+    for row in rows:
+        if str(row["id"]) == str(job.get("id")):
+            continue
+        if _normalize_company_name(row["company"]) == company:
+            return {"id": str(row["id"]), "company": row["company"], "title": row["title"]}
+    return None
+
+
 def _handle_continue_chat_prompt(target_id: str) -> dict:
-    """Handle BOSS's “already chatted with this Boss” prompt (v56 图4-5).
+    """Detect BOSS's “already chatted with this Boss” prompt (v57 图1).
 
     同一个 Boss/公司之前沟通过、现在投它家另一个岗位时，BOSS 会在聊天页
-    弹“温馨提示：您与该Boss已沟通过，是否就新职位继续沟通？”，按钮是
-    “沟通新职位”/“取消”。以前这里没人处理：聊天页迟迟对不上新岗位，
-    _wait_for_chat_page 超时后报“未进入具体聊天会话，可能是BOSS继续
-    沟通跳转失败”。现在看到这个弹窗就点“沟通新职位”，让会话切到新
-    岗位再继续发招呼语；没弹窗时什么都不做、直接返回。
+    弹“温馨提示：您与该Boss已沟通过，是否就新职位继续沟通？”。
+    v56 看到就点“沟通新职位”继续发；v57 起默认跳过：再发就是重复
+    打扰同一家公司——看到这个提示就直接跳过该岗位，不点按钮、不发
+    招呼语。调用方把返回当跳过处理，不重试、不计失败。没弹窗时什么
+    都不做、直接返回。探测失败（页面没回话）也当没弹窗，不凭一次失
+    败就跳过。
     """
     result = _parse_js_result(evaluate(target_id, """
     (() => {
@@ -474,26 +509,16 @@ def _handle_continue_chat_prompt(target_id: str) -> dict:
             const text = (element.innerText || element.textContent || '').trim();
             return /已沟通过/.test(text) && /就新职位/.test(text);
         });
-        if (!prompt) return JSON.stringify({success: true, clicked: false});
-        const buttons = Array.from(prompt.querySelectorAll('button, [role="button"], a'))
-            .filter((element) => {
-                if (!visible(element) || element.disabled || element.classList.contains('disabled')) return false;
-                return /沟通新职位/.test((element.innerText || element.textContent || '').trim());
-            });
-        const button = buttons[0];
-        if (!button) return JSON.stringify({success: false, error: 'continue_chat_button_missing'});
-        button.click();
-        return JSON.stringify({success: true, clicked: true});
+        return JSON.stringify({success: true, found: Boolean(prompt)});
     })()
     """))
-    if not result.get("success"):
+    if result.get("found"):
         return {
-            **result,
-            "history_detail": "检测到“已沟通过”提示，但没找到“沟通新职位”按钮",
+            "success": False,
+            "error": SAME_COMPANY_ALREADY_GREETED,
+            "history_detail": "这家公司已沟通过其他岗位，跳过",
             "skip_backoff": True,
         }
-    if result.get("clicked"):
-        return {"success": True, "action": "continue_chat_confirmed", "clicked": True}
     return {"success": True, "action": "no_continue_prompt", "clicked": False}
 
 
@@ -1084,6 +1109,11 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
     if chat_ready.get("error") == "stopped":
         return chat_ready, None
+    # v57 图1：等聊天页时撞上“已沟通过”提示——这家公司已投过别的
+    # 岗位，直接跳过，不走下面真实点击兜底重试。
+    if chat_ready.get("error") == SAME_COMPANY_ALREADY_GREETED:
+        close_tab(target_id)
+        return chat_ready, None
     if not chat_ready.get("success") and contact_action not in {
         "first_contact_submitted",
         "preset_confirmed",
@@ -1114,6 +1144,10 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
             if chat_ready.get("success"):
                 target_id = _adopt_chat_target(target_id, chat_ready, show_browser)
             if chat_ready.get("error") == "stopped":
+                return chat_ready, None
+            # v57 图1：兜底重进后也撞上“已沟通过”提示——同样跳过，不重试。
+            if chat_ready.get("error") == SAME_COMPANY_ALREADY_GREETED:
+                close_tab(target_id)
                 return chat_ready, None
 
     if not chat_ready.get("success"):
@@ -1434,6 +1468,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
         "deferred_count": len(workbench_job_ids),
         "quota_deferred_count": 0,
         "already_sent": 0,
+        "same_company_skipped": 0,
         "daily_limit": 0,
         "remaining_quota": 0,
         "per_platform_limits": {},
@@ -1558,6 +1593,20 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     round_sent = 0
     workbench_log = config.get("_workbench_log")
 
+    def report_send_progress() -> None:
+        """把实时投递进度推给面板：跳过也推，不然进度条卡在总数下面。"""
+        send_progress = config.get("_workbench_send_progress")
+        if callable(send_progress):
+            try:
+                send_progress({
+                    "sent": sent_count,
+                    "failed": send_report["failed_count"],
+                    "attempted": send_report["attempted_count"],
+                    "total": len(workbench_job_ids) if workbench_job_ids else len(jobs),
+                })
+            except Exception:
+                pass
+
     # 错峰：投递队列按平台分组（采集顺序），组与组之间插一段随机停顿，
     # 避免同一瞬间多平台高频请求；组内顺序不变。
     platform_order = config.get("collection", {}).get("default_order") or list(DEFAULT_PLATFORM_ORDER)
@@ -1672,6 +1721,18 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     console.print(f"[yellow]    ! {platform_display_name(platform)}今日已挂起（连续失败触发熔断），跳过[/yellow]")
                     progress.update(task, advance=1)
                     continue
+                # v57 图1：这家公司已经投过别的岗位——默认跳过，不开浏览器、
+                # 不发招呼语、不计失败；岗位留在待发送里，下轮还跳过。
+                same_company = _find_same_company_sent_job(db, job)
+                if same_company is not None:
+                    send_report["same_company_skipped"] = int(send_report.get("same_company_skipped", 0) or 0) + 1
+                    skip_detail = f"{same_company['company']}｜{same_company['title']} 已投过，跳过"
+                    console.print(f"[yellow]跳过岗位：{current_job}（{skip_detail}）[/yellow]")
+                    if callable(workbench_log):
+                        workbench_log(f"跳过：{current_job}（{skip_detail}）")
+                    report_send_progress()
+                    progress.update(task, advance=1)
+                    continue
                 if not greeting and platform == "boss":
                     update_job_status(db, job["id"], "error")
                     update_job_last_error(db, job["id"], "该岗位没有已生成的招呼语，无法发送", "no_greeting")
@@ -1697,6 +1758,21 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     if result_data.get("error") == "stopped":
                         send_report["stop_reason"] = "stopped"
                         break
+
+                # v57 图1：投递中撞上“已沟通过”提示——这家公司已投过别的
+                # 岗位，直接跳过：不计失败、不改岗位状态、不触发退避/熔断。
+                if result_data.get("error") == SAME_COMPANY_ALREADY_GREETED:
+                    send_report["same_company_skipped"] = int(send_report.get("same_company_skipped", 0) or 0) + 1
+                    skip_detail = result_data.get("history_detail") or "这家公司已沟通过其他岗位，跳过"
+                    console.print(f"[yellow]跳过岗位：{current_job}（{skip_detail}）[/yellow]")
+                    if callable(workbench_log):
+                        workbench_log(f"跳过：{current_job}（{skip_detail}）")
+                    if failed_target_id:
+                        close_tab(failed_target_id)
+                        failed_target_id = None
+                    report_send_progress()
+                    progress.update(task, advance=1)
+                    continue
 
                 send_report["attempted_count"] += 1
 
@@ -1843,17 +1919,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 # v54 图8：每投完一个就把实时进度推给面板——以前只在整批
                 # 发完后才写指标，投递阶段主进度条只能看到上一轮的打分
                 # 进度。回调失败不影响投递，静默跳过。
-                send_progress = config.get("_workbench_send_progress")
-                if callable(send_progress):
-                    try:
-                        send_progress({
-                            "sent": sent_count,
-                            "failed": send_report["failed_count"],
-                            "attempted": send_report["attempted_count"],
-                            "total": len(workbench_job_ids) if workbench_job_ids else len(jobs),
-                        })
-                    except Exception:
-                        pass
+                report_send_progress()
 
                 progress.update(task, advance=1)
 

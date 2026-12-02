@@ -1,7 +1,9 @@
-// 假 Chrome + 真 cdp-proxy 联调：后台标签页新开窗口要被最小化。
+// 假 Chrome + 真 cdp-proxy 联调：后台标签页的窗口要被最小化。
 // 用法：node /tmp/test-proxy-minimize.mjs（退出码 0 = 通过）
 // 覆盖：第一个后台标签新开窗口 → setWindowBounds minimized；
-// 第二个后台标签复用已有窗口 → 不最小化；前台标签 → 不最小化。
+// v57 图2/图3：第二个后台标签复用已有窗口 → 也要最小化（旧行为
+// 是不最小化，建标签时已有窗口会被顶到前台闪一下）；前台标签 →
+// 不最小化。
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -123,18 +125,20 @@ try {
 
   const r2 = await createTab('url=https://example.com/job2&background=1');
   check(r2.targetId === 'tab-2', `第二个后台标签建出 tab-2（实际 ${r2.targetId}）`);
-  check(minimizeCalls().length === 2, `复用已有窗口时不再最小化（实际 ${minimizeCalls().length} 次）`);
+  // v57 图2/图3：复用已有窗口也要最小化 2 次（立即+复核），否则建标
+  // 签时窗口被顶到前台闪一下。总数从 2 次变成 4 次。
+  check(minimizeCalls().length === 4, `复用已有窗口的后台标签也最小化 2 次（实际 ${minimizeCalls().length} 次）`);
 
   const r3 = await createTab('url=https://example.com/job3');
   check(r3.targetId === 'tab-3', `前台标签建出 tab-3（实际 ${r3.targetId}）`);
-  check(minimizeCalls().length === 2, `前台标签不最小化（实际 ${minimizeCalls().length} 次）`);
+  check(minimizeCalls().length === 4, `前台标签不最小化（实际 ${minimizeCalls().length} 次）`);
 
   // v54：/minimize 端点——站内自己开的标签认领后补最小化。
   const minRes = await fetch(`http://127.0.0.1:${PROXY_PORT}/minimize?target=tab-2`, { signal: AbortSignal.timeout(15000) });
   const minData = await minRes.json();
   check(minData.ok === true, '/minimize 返回 ok');
-  check(minimizeCalls().length === 3, `/minimize 把 tab-2 所在窗口最小化 1 次（实际 ${minimizeCalls().length} 次）`);
-  check(minimizeCalls()[2]?.params?.windowId === 2, '/minimize 最小化的是 tab-2 的窗口 windowId 2');
+  check(minimizeCalls().length === 5, `/minimize 把 tab-2 所在窗口最小化 1 次（实际 ${minimizeCalls().length} 次）`);
+  check(minimizeCalls()[4]?.params?.windowId === 2, '/minimize 最小化的是 tab-2 的窗口 windowId 2');
 } catch (error) {
   console.error('proxy output:', proxyOutput);
   fail(`调用异常：${error.message}`);

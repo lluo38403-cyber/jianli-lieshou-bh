@@ -1381,6 +1381,7 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		"send_deferred": deferred_count,
 		"send_quota_deferred": quota_deferred_count,
 		"send_already_today": int(report.get("already_sent", 0) or 0),
+		"send_same_company_skipped": int(report.get("same_company_skipped", 0) or 0),
 		"send_daily_limit": int(report.get("daily_limit", 0) or 0),
 		"send_remaining_quota": int(report.get("remaining_quota", 0) or 0),
 	})
@@ -1391,6 +1392,10 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 	)
 	if failed_count:
 		_log(task, f"{failed_count} 个岗位发送失败已单独记录，继续后续流程")
+	# v57 图1：同公司已投过的岗位默认跳过，不算失败，单独报一行数。
+	same_company_skipped = int(report.get("same_company_skipped", 0) or 0)
+	if same_company_skipped:
+		_log(task, f"{same_company_skipped} 个岗位因这家公司已投过其他岗位而跳过")
 	if quota_deferred_count:
 		_log(task, f"{quota_deferred_count} 个岗位因今日发送额度未执行，已保留在“待发送招呼语”")
 	if paused_count:

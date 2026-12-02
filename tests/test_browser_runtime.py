@@ -446,16 +446,22 @@ class BrowserRuntimeSourceTests(unittest.TestCase):
         self.assertNotIn("waitForLoad", new_route)
 
     def test_cdp_proxy_minimizes_before_binding_session(self):
-        """v54 图7：最小化必须在绑定会话之前，否则窗口已经闪过。"""
+        """v54 图7：最小化必须在绑定会话之前，否则窗口已经闪过。
+
+        v57 图2/图3：后台标签一律最小化，不分新窗口还是已有窗口——
+        旧的“只最小化新建窗口”会让已有窗口在建标签时顶到前台闪一下。
+        """
         script = Path(__file__).parents[1] / "src" / "bosshunter" / "browser" / "runtime" / "cdp-proxy.mjs"
         source = script.read_text(encoding="utf-8")
         new_route = source.split("pathname === '/new'", 1)[1].split("pathname === '/close'", 1)[0]
 
         self.assertLess(
-            new_route.index("minimizeWindowIfNew(targetId, knownWindows)"),
+            new_route.index("minimizeTargetWindow(targetId)"),
             new_route.index("ensureSession(targetId)"),
             "第一次最小化要在 ensureSession 之前",
         )
+        self.assertNotIn("minimizeWindowIfNew", source)
+        self.assertNotIn("windowIdsOfPages", source)
         self.assertIn("pathname === '/minimize'", source)
 
     def test_host_tabs_open_in_background_and_captcha_activates(self):

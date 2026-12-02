@@ -300,6 +300,28 @@ class CollectionOrchestratorTests(TestCase):
         self.assertEqual(result["platforms"]["zhilian"]["reason_code"], "login_required")
         self.assertEqual(result["platforms"]["boss"]["new"], 1)
 
+    def test_blocked_platform_does_not_cancel_auto_scoring_for_other_platforms(self):
+        """v57 图5：一个平台被登录墙拦住，另一平台的新岗位照样自动打分。
+
+        以前门里有 `not errors`，一个平台 blocked 就让整个打分全跳——
+        开关开着、3 个新岗位一个都没打分，就是这个门。被拦的平台照旧
+        记 completed_with_errors，不影响别的平台。
+        """
+        events = []
+        registry = CollectorRegistry({
+            "zhilian": lambda: _BlockedCollector("zhilian", events, "login_required"),
+            "boss": lambda: _FakeCollector("boss", events, [_candidate("boss", "boss-new-1")]),
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("bosshunter.ai.scorer.score_jobs") as score_jobs:
+                result = CollectionOrchestrator(
+                    {}, db_path=Path(tmp) / "collection.db", registry=registry
+                ).run(_options(order=["zhilian", "boss"], auto_score=True))
+        score_jobs.assert_called_once()
+        self.assertEqual(score_jobs.call_args.kwargs["job_ids"], ["boss-new-1"])
+        self.assertEqual(result["status"], "completed_with_errors")
+        self.assertEqual(result["platforms"]["zhilian"]["reason_code"], "login_required")
+
     def test_non_login_block_still_stops_the_remaining_queue(self):
         events = []
         registry = CollectorRegistry({

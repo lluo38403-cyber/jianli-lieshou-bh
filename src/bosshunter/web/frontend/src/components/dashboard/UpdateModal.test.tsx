@@ -218,7 +218,8 @@ describe('UpdateModal', () => {
     expect(modal.className).toContain('inset-x-4')
     expect(modal.className).toContain('sm:w-[26rem]')
     expect(modal.className).toContain('max-h-[calc(100dvh-2rem)]')
-    // 说明最多三行，超长也不把卡片撑成细长条。
-    expect(screen.getByText(/更快更稳/).className).toContain('line-clamp-3')
+    // v57 图1：说明不再硬夹 3 行——全文换行显示，太长了正文区自己滚，
+    // 不能把底下半句截掉。
+    expect(screen.getByText(/更快更稳/).className).not.toContain('line-clamp-3')
   })
 })

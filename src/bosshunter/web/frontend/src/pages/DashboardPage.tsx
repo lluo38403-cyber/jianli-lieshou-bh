@@ -11,6 +11,7 @@ import { useAuth } from '@/hooks/useAuth'
 import { AuthStatusBar } from '@/components/dashboard/AuthStatusBar'
 import { useJobSearch, buildJobSearchParams, type JobSortKey, type JobSortOrder } from '@/hooks/useJobSearch'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 import { ModalPortal } from '@/components/ui/modal-portal'
 import { START_ONBOARDING_EVENT } from '@/components/onboarding/OnboardingTour'
 import { AnimatedNumber } from '@/components/AnimatedNumber'
@@ -2363,9 +2364,33 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const [permanentDeleteIds, setPermanentDeleteIds] = useState<string[]>([])
   const [permanentDeleteAcknowledged, setPermanentDeleteAcknowledged] = useState(false)
   const { items, total, allTotal, cityOptions, loading, error, lastRefreshedAt: jobsRefreshedAt, refresh: refreshJobs } = useJobSearch(filters, page, pageSize, sortBy, sortOrder)
-  const { config } = useConfig()
+  const { config, updateConfig } = useConfig()
   // 分数发光的门槛就是“多少分以上才投”：配置里改了阈值，发光跟着变。
   const scoreThreshold = typeof config?.scoring?.threshold === 'number' ? config.scoring.threshold : 60
+  /** v57 图2：找工作页也要有“显示浏览器”开关——以前只有“投递跟进”页
+   * 有，找工作阶段的浏览器根本没人管。开关和投递跟进页是同一个配置，
+   * 改了马上保存（同一条保存链路），不用再去设置页点保存。 */
+  const showBrowser = Boolean(config?.ui?.show_delivery_browser)
+  const saveShowBrowser = (value: boolean) => {
+    if (!config) return
+    updateConfig('ui.show_delivery_browser', value)
+    const next = JSON.parse(JSON.stringify(config))
+    next.ui = { ...(next.ui ?? {}), show_delivery_browser: value }
+    void fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    })
+      .then(async response => {
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || !data.success) throw new Error(data.error || '没保存上')
+        setNotice(value ? '已保存：找工作和投递时会显示浏览器窗口。' : '已保存：找工作和投递时浏览器保持在后台。')
+      })
+      .catch(() => {
+        updateConfig('ui.show_delivery_browser', !value)
+        setNotice('显示浏览器开关没保存上，检查一下网络。')
+      })
+  }
   const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench, pauseTask, resumeTask, stopTask } = useDashboard('workbench')
   const deliveryTask = deliveryWorkbench.task?.mode === 'deliver'
     ? deliveryWorkbench.task
@@ -2868,6 +2893,12 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
       {notice && <div className="mb-4 rounded-xl bg-secondary px-4 py-3 text-sm text-primary">{notice}</div>}
       <div className="mb-3">
         <TaskPhaseProgress task={deliveryWorkbench.task || deliveryWorkbench.last_task} />
+        {/* v57 图2：找工作页的显示浏览器开关——没任务时也看得见，免得
+          找工作阶段浏览器闪出来了却没地方关。 */}
+        <label className="mt-2 flex items-center gap-2 text-xs font-bold text-muted" title="开着找工作和投递时显示浏览器窗口，关着后台静默跑">
+          显示浏览器
+          <Switch aria-label="显示浏览器" checked={showBrowser} onChange={value => saveShowBrowser(value)} />
+        </label>
         {jobsTaskControllable && jobsActiveTask && (
           <div className="mt-2 flex flex-wrap gap-2">
             {jobsActiveTask.status === 'running' && (
@@ -3179,7 +3210,7 @@ function MonitorExecutionView({
       .then(async response => {
         const data = await response.json().catch(() => ({}))
         if (!response.ok || !data.success) throw new Error(data.error || '没保存上')
-        setNotice(value ? '已保存：投递时会显示浏览器窗口。' : '已保存：投递时浏览器保持在后台。')
+        setNotice(value ? '已保存：找工作和投递时会显示浏览器窗口。' : '已保存：找工作和投递时浏览器保持在后台。')
       })
       .catch(() => {
         updateConfig('ui.show_delivery_browser', !value)

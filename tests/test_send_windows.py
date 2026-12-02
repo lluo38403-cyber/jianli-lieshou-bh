@@ -118,7 +118,7 @@ class NoWindowGatingTests(unittest.TestCase):
             db = get_db(db_path)
             for number in range(2):
                 job_id = str(number)
-                insert_job(db, {"id": job_id, "title": "Test", "company": "Test", "url": "https://www.zhipin.com/test"})
+                insert_job(db, {"id": job_id, "title": "Test", "company": f"Test-{job_id}", "url": "https://www.zhipin.com/test"})  # v57 图1：同公司不同岗位默认跳过——批量/轮次测试要发 N 个岗位，公司必须各不相同，否则第二条起就被跳过
                 update_job_status(db, job_id, "ready")
                 update_job_greeting(db, job_id, "Test greeting")
             db.close()
@@ -139,7 +139,7 @@ class NoWindowGatingTests(unittest.TestCase):
             db = get_db(db_path)
             for number in range(2):
                 job_id = str(number)
-                insert_job(db, {"id": job_id, "title": "Test", "company": "Test", "url": "https://www.zhipin.com/test"})
+                insert_job(db, {"id": job_id, "title": "Test", "company": f"Test-{job_id}", "url": "https://www.zhipin.com/test"})  # v57 图1：同公司不同岗位默认跳过——批量/轮次测试要发 N 个岗位，公司必须各不相同，否则第二条起就被跳过
                 update_job_status(db, job_id, "ready")
                 update_job_greeting(db, job_id, "Test greeting")
             db.close()
@@ -287,7 +287,7 @@ class BatchRestTests(unittest.TestCase):
         db = get_db(db_path)
         for number in range(count):
             job_id = str(number)
-            insert_job(db, {"id": job_id, "title": "Test", "company": "Test", "url": "https://www.zhipin.com/test"})
+            insert_job(db, {"id": job_id, "title": "Test", "company": f"Test-{job_id}", "url": "https://www.zhipin.com/test"})  # v57 图1：同公司不同岗位默认跳过——批量/轮次测试要发 N 个岗位，公司必须各不相同，否则第二条起就被跳过
             update_job_status(db, job_id, "ready")
             update_job_greeting(db, job_id, "Test greeting")
         db.close()
@@ -371,7 +371,7 @@ class RoundRestTests(unittest.TestCase):
         db = get_db(db_path)
         for number in range(count):
             job_id = str(number)
-            insert_job(db, {"id": job_id, "title": "Test", "company": "Test", "url": "https://www.zhipin.com/test"})
+            insert_job(db, {"id": job_id, "title": "Test", "company": f"Test-{job_id}", "url": "https://www.zhipin.com/test"})  # v57 图1：同公司不同岗位默认跳过——批量/轮次测试要发 N 个岗位，公司必须各不相同，否则第二条起就被跳过
             update_job_status(db, job_id, "ready")
             update_job_greeting(db, job_id, "Test greeting")
         db.close()
@@ -477,7 +477,7 @@ class PauseRefreshTests(unittest.TestCase):
         db = get_db(db_path)
         for number in range(count):
             job_id = str(number)
-            insert_job(db, {"id": job_id, "title": "Test", "company": "Test", "url": "https://www.zhipin.com/test"})
+            insert_job(db, {"id": job_id, "title": "Test", "company": f"Test-{job_id}", "url": "https://www.zhipin.com/test"})  # v57 图1：同公司不同岗位默认跳过——批量/轮次测试要发 N 个岗位，公司必须各不相同，否则第二条起就被跳过
             update_job_status(db, job_id, "ready")
             update_job_greeting(db, job_id, "Test greeting")
         db.close()

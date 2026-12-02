@@ -143,7 +143,10 @@ export function CollectProgress({ metrics, status }: ScoringProgressProps) {
   return (
     <section className="mt-3 rounded-xl border border-card-border bg-surface px-3 py-3" aria-label="找岗位进度">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="font-semibold">正在找岗位 · {state}</span>
+        {/* v57 图4/图5/图6：任务结束了标题不能还写“正在找岗位”——满格的
+          条 + “正在”两个字，首页和找工作页看起来就像还在跑。跑着才
+          写“正在找岗位”，结束了只写“找岗位”。 */}
+        <span className="font-semibold">{running ? '正在找岗位' : '找岗位'} · {state}</span>
         <span className="tabular-nums text-muted">{running || seen > 0 ? `已看 ${seen} 个，新增 ${added} 个` : '还没开始找'}</span>
       </div>
       <div

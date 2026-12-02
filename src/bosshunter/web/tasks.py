@@ -9,6 +9,7 @@ from threading import Event, Lock, Thread, Timer
 from typing import Any, Callable
 from uuid import uuid4
 
+from bosshunter.browser import minimize_work_browser, set_show_browser
 from bosshunter.browser.ownership import browser_execution
 from contextlib import nullcontext
 
@@ -306,6 +307,27 @@ class WorkbenchTaskRunner:
             thread.join(timeout=timeout)
 
     def _run(self, task: WorkbenchTask, config: dict, generation: int) -> None:
+        # v57 图2/图3：“显示浏览器”开关是找工作和投递共用的。任务开始
+        # 时按配置统一设一次，整个任务期间所有后台标签都按它走。开关本
+        # 身只是改一个进程内标志，立即生效；上轮可能留在前台的工作窗口
+        # 由一个定时器晚 0.5 秒压回后台——不能同步做、也不能立刻另起线
+        # 程做：首次调 runtime 接口要现 import httpx（约 0.3 秒纯 CPU）
+        # 再加健康检查（约 0.7 秒），会抢执行器线程的 GIL、拖慢任务启
+        # 动，调用方的 mock 都撤了执行器还没起（test_web_api_routes
+        # 的 greet 任务就是这样被拖死的，实测）。晚 0.5 秒不影响效果：
+        # 新标签本来就由 cdp-proxy 在建时最小化，预压只是收拾上轮残留
+        # 的窗口；0.5 秒后执行器早已起步，mock 早已生效。
+        show_browser = bool((config.get("ui") or {}).get("show_delivery_browser", False))
+        set_show_browser(show_browser)
+        # 只给真的会碰浏览器的任务（full/collect/monitor/deliver，和下面
+        # browser_execution 同一套）安排预压：打招呼/打分任务根本不碰
+        # 浏览器，预压只是白白拖慢任务启动——test_web_api_routes 的
+        # greet 任务就是这样被拖死的（mock 在请求返回时就撤了，执行器
+        #  import 必须在那之前完成）。
+        if not show_browser and task.mode in {"full", "collect", "monitor", "deliver"}:
+            timer = Timer(0.5, minimize_work_browser)
+            timer.daemon = True
+            timer.start()
         try:
             executor = self._executors.get(task.mode)
             if executor:
@@ -333,6 +355,7 @@ class WorkbenchTaskRunner:
                     task.error = str(exc)
                 task.updated_at = datetime.now().isoformat(timespec="seconds")
         finally:
+            set_show_browser(False)
             with self._lock:
                 timer = self._deadline_timers.pop(task.id, None)
                 if self._generations.get(task.id) == generation:

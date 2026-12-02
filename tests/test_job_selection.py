@@ -742,7 +742,11 @@ class JobSelectionTests(unittest.TestCase):
 
     def test_send_greetings_reports_failed_and_quota_deferred_jobs_separately(self):
         jobs = [_job(f"quota-{index}") for index in range(3)]
-        for job in jobs:
+        for index, job in enumerate(jobs):
+            # v57 图1：同公司不同岗位默认跳过——这组要测的是失败/额度
+            # 记账，三条岗位必须来自不同公司，不然第二条起就被同公司
+            # 跳过规则拦住了，根本走不到失败/额度分支。
+            job["company"] = f"Example-{index}"
             job["greeting"] = f"您好，我对 {job['id']} 很感兴趣。"
 
         with tempfile.TemporaryDirectory() as tmp:

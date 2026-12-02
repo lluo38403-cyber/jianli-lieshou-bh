@@ -89,6 +89,50 @@ describe('DeliveryTaskList', () => {
     expect(screen.getByText('新开的投递')).toBeTruthy()
   })
 
+  it('a new running task covers the previous completed task (v57 图7)', () => {
+    renderList(
+      [
+        buildTask({ id: 'task-new', label: '确认投递', status: 'running', logs: [] }),
+        buildTask({ id: 'task-old', label: '运行全流程', status: 'completed', logs: [] }),
+      ],
+      [],
+    )
+    expect(screen.getByText('确认投递')).toBeTruthy()
+    expect(screen.queryByText('运行全流程')).toBeNull()
+  })
+
+  it('a single completed task still shows until a newer task starts (v57 图7)', () => {
+    renderList(
+      [buildTask({ id: 'task-done', label: '运行全流程', status: 'completed', logs: [] })],
+      [],
+    )
+    expect(screen.getByText('运行全流程')).toBeTruthy()
+  })
+
+  it('two simultaneously running tasks both stay (v57 图7 例外)', () => {
+    renderList(
+      [
+        buildTask({ id: 'task-a', label: '确认投递 A', status: 'running', logs: [] }),
+        buildTask({ id: 'task-b', label: '确认投递 B', status: 'running', logs: [] }),
+      ],
+      [],
+    )
+    expect(screen.getByText('确认投递 A')).toBeTruthy()
+    expect(screen.getByText('确认投递 B')).toBeTruthy()
+  })
+
+  it('only the newest completed task shows when several completed tasks stack up (v57 图7)', () => {
+    renderList(
+      [
+        buildTask({ id: 'task-new-done', label: '刚投完的投递', status: 'completed', logs: [] }),
+        buildTask({ id: 'task-old-done', label: '更早投完的投递', status: 'completed', logs: [] }),
+      ],
+      [],
+    )
+    expect(screen.getByText('刚投完的投递')).toBeTruthy()
+    expect(screen.queryByText('更早投完的投递')).toBeNull()
+  })
+
   it('shows queued and failed jobs with flow steps and the persisted failure reason, and skips already-sent jobs', () => {
     renderList(
       [buildTask({ status: 'completed', metrics: { send_requested: 3, send_success: 1, send_failed: 1, send_deferred: 1 } })],
