@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
-import { useDashboard, type Job } from './useDashboard'
+import { useDashboard, __resetSharedWorkbenchForTests, type Job } from './useDashboard'
 
 const jsonResponse = (body: unknown) => new Response(JSON.stringify(body))
 
@@ -9,6 +9,9 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  // v60：清掉模块级共享快照——同文件内各用例共用模块实例，不清会在
+  // 用例之间漏进上一个用例的快照（1.5 秒复用）。
+  __resetSharedWorkbenchForTests()
 })
 
 describe('greeting save and dashboard refresh', () => {
@@ -171,20 +174,23 @@ describe('dashboard progress polling', () => {
     expect(result.current.refreshing).toBe(false)
   })
 
-  it('aborts and ignores a poll left over from a previous scope', async () => {
+  it('shares one workbench poll across a scope change and applies its result once (v60)', async () => {
+    // v60：workbench 请求是模块级共享的，不属于某一个实例——切 scope
+    // 不掐断正在飞的那次请求（以前实例的 AbortController 会直接 abort
+    // 掉它）；旧 scope 那次 fetchAll 不再写 state，新 scope 那次正常
+    // 应用共享结果。history 仍是新 scope 自己拉。
     vi.useFakeTimers()
     let finishOld!: (value: Response) => void
     const fetchMock = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finishOld = resolve }))
-      // 监控页也会读 workbench（投递任务列表）：先是 workbench，再是历史。
-      .mockResolvedValueOnce(jsonResponse({ task: null }))
       .mockResolvedValueOnce(jsonResponse([]))
     vi.stubGlobal('fetch', fetchMock)
     const { result, rerender } = renderHook(({ scope }: { scope: 'workbench' | 'monitor' }) => useDashboard(scope), { initialProps: { scope: 'workbench' as 'workbench' | 'monitor' } })
     rerender({ scope: 'monitor' })
     await act(async () => {})
-    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true)
+    // workbench 一次 + 新 scope 的 history 一次；共享请求没被重发。
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     await act(async () => { finishOld(jsonResponse({ task: { metrics: { ai_completed: 99 } } })) })
-    expect(result.current.workbench.task).toBeNull()
+    expect(result.current.workbench.task?.metrics?.ai_completed).toBe(99)
     expect(result.current.history).toEqual([])
   })
 })

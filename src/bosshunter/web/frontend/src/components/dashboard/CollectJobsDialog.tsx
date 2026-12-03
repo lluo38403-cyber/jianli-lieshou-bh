@@ -7,6 +7,7 @@ import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import type { WorkbenchTask } from '@/hooks/useDashboard'
 import { PLATFORM_LABELS, PLATFORM_SHORT_LABELS } from '@/lib/platforms'
+import { formatPlatformCollectStatus } from '@/lib/taskStatus'
 
 type PlatformId = 'boss' | 'zhilian' | '51job' | 'liepin'
 
@@ -429,7 +430,7 @@ export function CollectJobsDialog({ open, mode = 'collect', activeTask, onClose,
               {Object.entries(activeTask.progress.platforms).map(([platform, state]) => (
                 <div key={platform} className="rounded-xl border border-card-border bg-card p-3 text-sm">
                   <div className="flex items-center justify-between font-black"><span>{PLATFORM_LABELS[platform] || platform}</span><span>新找到 {state.new}</span></div>
-                  <div className="mt-1 text-xs text-muted">{state.status} · {state.city || '等一下'} · {state.keyword || ''} · 第 {state.page || 0}/{state.max_pages || 0} 页</div>
+                  <div className="mt-1 text-xs text-muted">{formatPlatformCollectStatus(state.status)} · {state.city || '等一下'} · {state.keyword || ''} · 第 {state.page || 0}/{state.max_pages || 0} 页</div>
                   <div className="mt-1 text-xs text-muted">看了 {state.seen || 0} · 重复的 {state.duplicate || 0} · 筛掉的 {state.filtered || 0} · 没看懂的 {state.parse_failed || 0} · 没存上的 {state.save_failed || 0}</div>
                   {state.message && <div className="mt-1 text-xs text-primary">{state.message}</div>}
                 </div>

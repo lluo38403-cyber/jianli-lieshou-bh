@@ -70,3 +70,31 @@ export function formatStopReason(
   // 不认识的英文码/英文异常不上界面：只给一句中文，原始码留给日志和“查看原始错误”。
   return { text: '任务已停止，请查看任务日志。', tone: 'error' }
 }
+
+/** v60：只翻译原因码，不兜底成句。行内拼原因码的地方用这个：
+ * 认得的码给中文，认不得的给 ''（调用点直接不显示这一段），
+ * 英文码不上界面。已是中文的原文照放。 */
+export function formatReasonCode(code: string | undefined | null): string {
+  const raw = (code ?? '').trim()
+  if (!raw) return ''
+  const known = KNOWN_REASONS[raw]
+  if (known) return known.text
+  if (HAS_CJK.test(raw)) return raw
+  return ''
+}
+
+export interface FormattedJobError {
+  /** 行内显示的文案：已是中文的照放；英文技术串给一句中文兜底。 */
+  inline: string
+  /** 原始英文串（有才给，调用点放进“查看原始错误”折叠里）。 */
+  raw: string | null
+}
+
+/** v60：岗位“没发出去的原因”行内只放中文。英文技术串不上界面，
+ * 只留给“查看原始错误”。 */
+export function formatJobError(error: string | undefined | null): FormattedJobError {
+  const raw = (error ?? '').trim()
+  if (!raw) return { inline: '', raw: null }
+  if (HAS_CJK.test(raw)) return { inline: raw, raw: null }
+  return { inline: '原因见任务日志', raw }
+}

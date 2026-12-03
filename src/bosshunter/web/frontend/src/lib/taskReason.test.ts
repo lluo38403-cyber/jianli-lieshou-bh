@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatStopReason } from './taskReason'
+import { formatJobError, formatReasonCode, formatStopReason } from './taskReason'
 
 describe('formatStopReason (v59 supp3)', () => {
   it('translates daily_limit to Chinese with the daily number', () => {
@@ -45,5 +45,38 @@ describe('formatStopReason (v59 supp3)', () => {
     expect(formatStopReason('')).toEqual({ text: '', tone: 'expected' })
     expect(formatStopReason(null)).toEqual({ text: '', tone: 'expected' })
     expect(formatStopReason(undefined)).toEqual({ text: '', tone: 'expected' })
+  })
+})
+
+describe('formatReasonCode (v60)', () => {
+  it('translates a known code to Chinese', () => {
+    expect(formatReasonCode('daily_limit')).toBe('已达到设置的投递上限，明天继续')
+    expect(formatReasonCode('captcha')).toBe('触发平台安全验证，已安全暂停，请在浏览器里完成验证后继续')
+  })
+
+  it('passes Chinese text through and hides unknown codes', () => {
+    expect(formatReasonCode('已按你的要求停下')).toBe('已按你的要求停下')
+    // 不认的英文码不直显：调用方不渲染它，不会再出现“原因: daily_limit”这类裸码。
+    expect(formatReasonCode('some_future_code')).toBe('')
+    expect(formatReasonCode('')).toBe('')
+    expect(formatReasonCode(undefined)).toBe('')
+  })
+})
+
+describe('formatJobError (v60)', () => {
+  it('keeps Chinese errors inline and hides the raw string', () => {
+    expect(formatJobError('对方暂时不接受新消息')).toEqual({ inline: '对方暂时不接受新消息', raw: null })
+  })
+
+  it('replaces English technical errors inline and keeps the raw text for the fold', () => {
+    expect(formatJobError('ConnectionError: timeout after 30s')).toEqual({
+      inline: '原因见任务日志',
+      raw: 'ConnectionError: timeout after 30s',
+    })
+  })
+
+  it('returns empty for missing errors', () => {
+    expect(formatJobError('')).toEqual({ inline: '', raw: null })
+    expect(formatJobError(undefined)).toEqual({ inline: '', raw: null })
   })
 })

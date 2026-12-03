@@ -23,9 +23,12 @@ describe('greetPauseReasonLabel', () => {
     expect(greetPauseReasonLabel('请求内容超过当前模型的上下文限制 (context_limit)')).toBe('内容太长，装不下了')
   })
 
-  it('falls back to the raw reason for unknown kinds', () => {
-    expect(greetPauseReasonLabel('某个未知服务异常 (new_kind, status=500)')).toBe('某个未知服务异常 (new_kind, status=500)')
-    expect(greetPauseReasonLabel('没有 kind 后缀的原始错误')).toBe('没有 kind 后缀的原始错误')
+  it('returns empty string for unknown kinds so callers show the generic fallback (v60)', () => {
+    // v60：不认的 kind 不再原样回吐 raw——raw 里可能是英文技术串；
+    // 调用方（describeGreetTaskOutcome / 首页提示条）已经在空串时
+    // 兜底“打分服务出了点问题”。
+    expect(greetPauseReasonLabel('某个未知服务异常 (new_kind, status=500)')).toBe('')
+    expect(greetPauseReasonLabel('没有 kind 后缀的原始错误')).toBe('')
   })
 
   it('returns empty string for missing reasons', () => {

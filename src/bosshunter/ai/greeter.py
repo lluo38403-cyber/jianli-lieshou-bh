@@ -33,6 +33,9 @@ GREETING_PROMPT = """以求职者身份，写一条在{platform}发给HR的简�
 ## 我的背景（完整简历；通读后按岗位核心任务选择一项最相关的真实经历，不按出现顺序选取）
 {resume_summary}
 
+## 我的工作经历（只从这里取经历事实写进招呼语；没有单独识别出这一段时见完整简历）
+{work_experience}
+
 ## 目标岗位
 - 职位：{title}
 - 公司：{company}
@@ -59,6 +62,7 @@ GREETING_PROMPT = """以求职者身份，写一条在{platform}发给HR的简�
 5. 不得提及我的缺点、短板或经验缺口，只讲已具备的相关优势。
 6. 建议技术名词不超过2个，避免反复使用“项目”；项目名称仅在有助于说明相关经历时使用，不堆砌名称。
 7. 不得生成背景或亮点中未明确提供的网址。作品集仅在岗位关注案例、作品、设计或原型时可提一次，不作固定落款。
+8. 仅基于【我的工作经历】与【目标岗位】这两项输出可直接发送的招呼语：全文就是招呼语本身，不写任何说明、分析、标题、前缀、后缀或包装性文字，不反问、不提问。
 {critique_section}
 输出前核对用户偏好和事实，删去套话与多余收尾。只输出招呼语正文。
 """
@@ -148,6 +152,32 @@ def _parse_graduation_context(resume_content: str) -> str:
         f"{end_year} 年 {end_month} 月；{status}，{graduation_class}。"
         "生成招呼语时必须严格使用该毕业信息，不得改写为其他届别或状态。"
     )
+
+
+_WORK_EXPERIENCE_HEADINGS = ("工作经历", "工作经验", "职业经历", "实习经历")
+
+
+def _extract_work_experience(resume_text: str) -> str:
+    """Pull the work-experience section out of the resume for the greeting prompt.
+
+    v60：招呼语只基于【工作经历】与【目标岗位】写——经历事实单独成段
+    进提示词，模型不用再从整份简历里翻。按 `## ` 标题找“工作经历 /
+    工作经验 / 职业经历 / 实习经历”那一段，到下一个 `## ` 标题为止；
+    找不到就回 fallback 文案，让模型只用完整简历那段（不编经历）。
+    """
+    text = str(resume_text or "")
+    for heading in _WORK_EXPERIENCE_HEADINGS:
+        start = text.find(f"## {heading}")
+        if start < 0:
+            start = text.find(heading)
+        if start < 0:
+            continue
+        section = text[start:]
+        next_heading = section.find("\n## ", 1)
+        if next_heading > 0:
+            section = section[:next_heading]
+        return section.strip()[:1200] or "（未单独识别，见完整简历）"
+    return "（未单独识别，见完整简历）"
 
 
 def _positive_match_reason(score_reason: str) -> str:
@@ -258,6 +288,33 @@ def _json_greeting_text(value: object) -> str | None:
     return None
 
 
+_PACKAGING_LINE_RE = re.compile(
+    r"^(?:以下是|下面是)?(?:为您准备的|我为您写的|为您写的)?"
+    r"(?:招呼语|打招呼语|私信|文案|消息内容|回复内容).{0,20}[:：]$"
+)
+_TRAILING_EXPLANATION_RE = re.compile(
+    r"^(?:以上就是|以上是|这条招呼语|这段招呼语|希望这条|如需修改|如需调整|如果需要).{0,80}$"
+)
+
+
+def _strip_greeting_packaging(greeting: str) -> str:
+    """Drop packaging lines the model wraps around the greeting itself.
+
+    v60：提示词要求“只输出招呼语正文”，但模型偶尔仍在前后贴包装
+    （“以下是为您准备的招呼语：” / 末尾的“希望这条招呼语能帮到您！”）。
+    只剥这两类：开头提到招呼语/私信/文案且以冒号结尾的包装行、末尾
+    提到招呼语本身或要求修改的说明句。招呼语只有一段时不动；正常
+    的结尾句（“希望能有机会进一步沟通”）不带“这条招呼语”字样，不会
+    被误剥；正文里的句子更不会动。
+    """
+    lines = [line for line in greeting.splitlines() if line.strip()]
+    while lines and _PACKAGING_LINE_RE.match(lines[0].strip()):
+        lines.pop(0)
+    while len(lines) > 1 and _TRAILING_EXPLANATION_RE.match(lines[-1].strip()):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
 def _normalize_greeting_response(response: str | None) -> str | None:
     """Accept common provider wrappers while rejecting non-answer payloads."""
     if not isinstance(response, str):
@@ -307,6 +364,7 @@ def _normalize_greeting_response(response: str | None) -> str | None:
         flags=re.IGNORECASE,
     )
     greeting = greeting.strip().strip('"\'“”‘’').strip()
+    greeting = _strip_greeting_packaging(greeting)
     if not greeting:
         return None
     if re.fullmatch(r"(?is)(?:抱歉|无法|不能).{0,80}", greeting):
@@ -454,7 +512,7 @@ def _generate_greeting_once(
     failure_feedback: list[str] | None = None,
 ) -> str | None:
     """Generate a single greeting attempt."""
-    jd_limit = 250 if compact else 500
+    jd_limit = 500 if compact else 1000
     jd_summary = _truncate_prompt_text(clean_job_description(job.get("jd", "")), jd_limit) or "无详细描述"
     critique_section = f"\n## 补充改进要求\n- {critique}\n" if critique else ""
 
@@ -480,6 +538,7 @@ def _generate_greeting_once(
     prompt = GREETING_PROMPT.format(
         platform=_platform_label(job),
         resume_summary=resume_summary,
+        work_experience=_extract_work_experience(resume_summary),
         title=job["title"],
         company=job["company"],
         salary=job["salary"] or "面议",

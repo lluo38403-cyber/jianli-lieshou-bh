@@ -33,6 +33,11 @@ export function ScoringProgress({ metrics, progress, status }: ScoringProgressPr
   const total = count(metrics?.ai_total)
   const completed = total > 0 ? Math.min(count(metrics?.ai_completed), total) : 0
   const percent = total > 0 ? Math.floor(completed * 100 / total) : undefined
+  // v60：终态收敛——任务结束了进度条就满格，不再停在中间百分比
+  // （以前 completed 时还停在 60% 的蓝条，看着像还在跑）；右边的
+  // “X/Y · P%”终态时也不再写百分比，只留计数。
+  const terminal = ['completed', 'failed', 'stopped', 'completed_with_errors'].includes(status)
+  const displayPercent = terminal ? 100 : percent
   const current = (progress?.scoring_current ?? []).filter((job) => job && typeof job.index === 'number')
   const running = ['running', 'stopping'].includes(status)
   const currentLine = running && current.length > 0
@@ -53,18 +58,18 @@ export function ScoringProgress({ metrics, progress, status }: ScoringProgressPr
     <section className="mt-3 rounded-xl border border-card-border bg-surface px-3 py-3" aria-label="这轮打分进度">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-semibold">这轮打分 · {state}</span>
-        <span className="tabular-nums text-muted">{total > 0 ? `已打 ${completed} / ${total} 个 · ${percent}%` : emptyText}</span>
+        <span className="tabular-nums text-muted">{total > 0 ? (terminal ? `已打 ${completed} / ${total} 个` : `已打 ${completed} / ${total} 个 · ${percent}%`) : emptyText}</span>
       </div>
       <div
         role="progressbar"
         aria-label="打分进度"
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={percent}
-        aria-valuetext={total > 0 ? `${state}，已处理 ${completed} / ${total} 个岗位，${percent}%` : `${state}，${emptyText}`}
+        aria-valuenow={displayPercent}
+        aria-valuetext={total > 0 ? `${state}，已处理 ${completed} / ${total} 个岗位${terminal ? '' : `，${percent}%`}` : `${state}，${emptyText}`}
         className="mt-2 h-2 overflow-hidden rounded-full bg-secondary"
       >
-        <div className={`h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none ${status === 'failed' ? 'bg-danger' : 'bg-primary'} ${percent === undefined && status === 'running' ? 'animate-pulse motion-reduce:animate-none' : ''}`} style={{ width: `${percent ?? (status === 'running' ? 15 : 0)}%` }} />
+        <div className={`h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none ${status === 'failed' ? 'bg-danger' : 'bg-primary'} ${percent === undefined && status === 'running' ? 'animate-pulse motion-reduce:animate-none' : ''}`} style={{ width: `${displayPercent ?? (status === 'running' ? 15 : 0)}%` }} />
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
         <span>通过 {count(metrics?.ai_passed)} 个</span>
@@ -92,10 +97,15 @@ export function DeliverProgress({ metrics, progress, status }: ScoringProgressPr
   const sent = deliver?.sent !== undefined ? count(deliver.sent) : count(metrics?.send_success)
   const failed = deliver?.failed !== undefined ? count(deliver.failed) : count(metrics?.send_failed)
   const percent = total > 0 ? Math.floor(Math.min(sent, total) * 100 / total) : undefined
+  // v60：终态收敛（同打分条）：结束了就满格，不再停在中间；达上限
+  // 停下时 sent<total 是常态，以前那条半截蓝条就是这么来的。
+  const terminal = ['completed', 'failed', 'stopped', 'completed_with_errors'].includes(status)
+  const displayPercent = terminal ? 100 : percent
   const state = status === 'paused' ? '先停下了'
     : status === 'stopping' ? '正在停下'
     : status === 'stopped' ? '已经停了'
     : status === 'failed' ? '这次没投成'
+    : status === 'completed_with_errors' ? '投完了，有几个没投好'
     : total > 0 && sent >= total ? '这轮投完了'
     : status === 'completed' ? '已经结束了'
     : '正在投递'
@@ -105,18 +115,18 @@ export function DeliverProgress({ metrics, progress, status }: ScoringProgressPr
     <section className="mt-3 rounded-xl border border-card-border bg-surface px-3 py-3" aria-label="这轮投递进度">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-semibold">这轮投递 · {state}</span>
-        <span className="tabular-nums text-muted">{total > 0 ? `已投 ${sent} / ${total} 个 · ${percent}%` : emptyText}</span>
+        <span className="tabular-nums text-muted">{total > 0 ? (terminal ? `已投 ${sent} / ${total} 个` : `已投 ${sent} / ${total} 个 · ${percent}%`) : emptyText}</span>
       </div>
       <div
         role="progressbar"
         aria-label="投递进度"
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={percent}
-        aria-valuetext={total > 0 ? `${state}，已投 ${sent} / ${total} 个岗位，${percent}%` : `${state}，${emptyText}`}
+        aria-valuenow={displayPercent}
+        aria-valuetext={total > 0 ? `${state}，已投 ${sent} / ${total} 个岗位${terminal ? '' : `，${percent}%`}` : `${state}，${emptyText}`}
         className="mt-2 h-2 overflow-hidden rounded-full bg-secondary"
       >
-        <div className={`h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none ${status === 'failed' ? 'bg-danger' : 'bg-primary'} ${percent === undefined && status === 'running' ? 'animate-pulse motion-reduce:animate-none' : ''}`} style={{ width: `${percent ?? (status === 'running' ? 15 : 0)}%` }} />
+        <div className={`h-full rounded-full transition-[width] duration-500 motion-reduce:transition-none ${status === 'failed' ? 'bg-danger' : 'bg-primary'} ${percent === undefined && status === 'running' ? 'animate-pulse motion-reduce:animate-none' : ''}`} style={{ width: `${displayPercent ?? (status === 'running' ? 15 : 0)}%` }} />
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
         <span>已投 {sent} 个</span>
@@ -169,6 +179,11 @@ export function MonitorProgress({ status }: { status: string }) {
   const state = status === 'paused' ? '先停下了'
     : status === 'stopping' ? '正在停下'
     : status === 'stopped' ? '已经停了'
+    // v60：以前 completed/failed 掉进默认分支，永远显示“正在等 HR 回
+    // 消息”——任务结束了还显示正在等。补终态分支。
+    : status === 'completed' ? '这轮看完了'
+    : status === 'completed_with_errors' ? '这轮看完了，有几个没看好'
+    : status === 'failed' ? '这次没看成'
     : '正在等 HR 回消息'
   return (
     <section className="mt-3 rounded-xl border border-card-border bg-surface px-3 py-3" aria-label="等 HR 回消息">

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Play, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { formatReasonCode } from '@/lib/taskReason'
 
 interface SessionSummary {
   id: string
@@ -82,10 +83,10 @@ export function CollectionSessionsPanel() {
       const activeMinutes = Math.round((state.phase_seconds?.collecting || 0) / 60)
       const waitingMinutes = Math.round(Object.entries(state.phase_seconds || {}).reduce((sum, [phase, seconds]) => sum + (phase === 'collecting' ? 0 : seconds), 0) / 60)
       return <div key={session.id} className="break-words py-3 text-xs leading-6">
-        <div className="flex flex-wrap justify-between gap-x-4"><span className="font-semibold">{new Date(state.started_at).toLocaleString()} · {phaseLabels[state.phase] || state.phase}</span><span>新找到 <strong className="tabular-nums">{session.collected_job_ids.length}</strong> · 第 {state.round} 轮</span></div>
+        <div className="flex flex-wrap justify-between gap-x-4"><span className="font-semibold">{new Date(state.started_at).toLocaleString()} · {phaseLabels[state.phase] || '未知阶段'}</span><span>新找到 <strong className="tabular-nums">{session.collected_job_ids.length}</strong> · 第 {state.round} 轮</span></div>
         <p className="text-muted">采集 {activeMinutes} 分钟 · 等了 {waitingMinutes} 分钟 · 到 {new Date(state.deadline_at).toLocaleString()}</p>
         <div className="flex flex-wrap gap-x-4 text-muted">{Object.entries(session.city_totals || {}).map(([city, count]) => <span key={city}>{city} {count}</span>)}</div>
-        {(state.manual_pending_reason || state.reason_code) && <p className={state.manual_pending_reason ? 'text-warning' : 'text-muted'}>{state.manual_pending_reason ? '等你处理：' : '怎么回事：'}{reasonLabels[state.manual_pending_reason || state.reason_code || ''] || state.manual_pending_reason || state.reason_code}</p>}
+        {(state.manual_pending_reason || state.reason_code) && <p className={state.manual_pending_reason ? 'text-warning' : 'text-muted'}>{state.manual_pending_reason ? '等你处理：' : '怎么回事：'}{reasonLabels[state.manual_pending_reason || state.reason_code || ''] || formatReasonCode(state.reason_code) || state.manual_pending_reason || '未知原因'}</p>}
         {state.next_wake_at && <p className="text-muted">最早恢复时间 {new Date(state.next_wake_at).toLocaleString()}</p>}
         {session.status === 'running' && <div className="mt-1 flex gap-2">
           {state.phase === 'waiting_user' && <Button size="sm" variant="secondary" disabled={Boolean(pending) || state.stop_requested} onClick={() => void act(session.id, 'continue')}><Play className="h-3.5 w-3.5" />接着找</Button>}

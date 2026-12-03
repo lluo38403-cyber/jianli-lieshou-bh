@@ -1,7 +1,8 @@
 import { Link } from 'react-router-dom'
 import type { DeliveryJob, WorkbenchTask } from '@/hooks/useDashboard'
 import { PLATFORM_SHORT_LABELS } from '@/lib/platforms'
-import { formatStopReason } from '@/lib/taskReason'
+import { formatStopReason, formatJobError } from '@/lib/taskReason'
+import { deliveryTaskStatusText, visibleDeliveryTasks } from '@/lib/taskStatus'
 import { ShowBrowserSwitch } from '@/components/dashboard/ShowBrowserSwitch'
 import { WaitCountdown } from '@/components/dashboard/WaitCountdown'
 
@@ -10,21 +11,6 @@ import { WaitCountdown } from '@/components/dashboard/WaitCountdown'
  * 它们在首页的任务面板里看。
  * 中途停下的任务（已停下、失败了）不留在这儿：它们已经结束了，占着
  * 列表只会把新任务往下挤；正在投、暂停中、刚投完的才留着。 */
-const DELIVERY_MODES = new Set(['deliver', 'full', 'monitor'])
-const HIDDEN_TASK_STATUSES = new Set(['stopped', 'failed'])
-
-const TASK_STATUS_LABELS: Record<string, string> = {
-  running: '投递中',
-  paused: '已暂停',
-  stopping: '正在停下',
-  completed: '已完成',
-  failed: '失败了',
-  stopped: '已停下',
-}
-
-function taskStatusLabel(status: string): string {
-  return TASK_STATUS_LABELS[status] ?? '未知状态'
-}
 
 function formatCount(value: unknown): number | null {
   const num = typeof value === 'number' ? value : Number(value)
@@ -34,18 +20,19 @@ function formatCount(value: unknown): number | null {
 /** 每个岗位的投递结果：状态仍以 jobs.status 为准，这里只翻译成大白话，
  * 再把“走到哪一步”按确认 → 投出 / 失败的顺序写出来。
  * 只列还没投出去的岗位（已确认排队中、没投出去）：已经投出去的岗位
- * 由同一页下面的“已投出的岗位”分区展示，这里不再重复列一遍。 */
-function jobResult(job: DeliveryJob, deliveryRunning: boolean): { label: string; detail: string; tone: 'ok' | 'bad' | 'wait' } {
-  const reason = (job.last_error || job.step_detail || '').trim()
+ * 由同一页下面的“已投出的岗位”分区展示，这里不再重复列一遍。
+ * 失败原因行内只放中文；英文技术串不直显，折叠在“查看原始错误”里。 */
+function jobResult(job: DeliveryJob, deliveryRunning: boolean): { label: string; detail: string; rawDetail: string | null; tone: 'ok' | 'bad' | 'wait' } {
+  const errorDisplay = formatJobError(job.last_error || job.step_detail || '')
   switch (job.status) {
     case 'error':
-      return { label: '没投出去', detail: reason || '没写原因，等着再试一次', tone: 'bad' }
+      return { label: '没投出去', detail: errorDisplay.inline || '没写原因，等着再试一次', rawDetail: errorDisplay.raw, tone: 'bad' }
     case 'approved':
       return deliveryRunning
-        ? { label: '正在排队，等着投', detail: '已经确认了，正在按顺序投', tone: 'wait' }
-        : { label: '已确认，等下次投递', detail: '已经确认了，下次投递时发出', tone: 'wait' }
+        ? { label: '正在排队，等着投', detail: '已经确认了，正在按顺序投', rawDetail: null, tone: 'wait' }
+        : { label: '已确认，等下次投递', detail: '已经确认了，下次投递时发出', rawDetail: null, tone: 'wait' }
     default:
-      return { label: '未知状态', detail: '', tone: 'wait' }
+      return { label: '未知状态', detail: '', rawDetail: null, tone: 'wait' }
   }
 }
 
@@ -82,15 +69,11 @@ export function DeliveryTaskList({
   showBrowser?: boolean
   onShowBrowserChange?: (checked: boolean) => void
 }) {
-  // v57 图7：新任务开始后，之前已结束的任务不再留在这儿——列表里只
-  // 留正在跑的（两个同时跑的都留）和最新一个刚结束的。tasks 是按开
-  // 始时间倒序来的：一个已结束任务前面还有别的投递任务，说明它已经
-  // 被更新的任务盖过去了，就藏起来；排在最前面的那个已结束任务还留
-  // 着，用户刚投完回来能看到结果。中途停下/失败的本来就藏（见下）。
-  const deliveryTasks = tasks
-    .filter(task => DELIVERY_MODES.has(task.mode) && !HIDDEN_TASK_STATUSES.has(task.status))
-    .filter((task, index, list) => task.status !== 'completed' || !list.slice(0, index).some(other => DELIVERY_MODES.has(other.mode)))
-    .slice(0, 5)
+  // v60：列表过滤收进 lib/taskStatus.visibleDeliveryTasks（单测覆盖）——
+  // 新任务开始后，之前已结束的任务不再留在这儿。v57 只认“前面有投递
+  // 类任务”，新任务是采集/打分/招呼语时旧卡片照样留着；v60 改为前面
+  // 有任何新任务（不限模式）就藏。正在跑的（两个同时跑的）都留。
+  const deliveryTasks = visibleDeliveryTasks(tasks)
   const runningCount = deliveryTasks.filter(task => task.status === 'running').length
   const deliveryRunning = deliveryTasks.some(task => task.status === 'running')
   // 还没投出去的岗位：已确认排队中、没投出去。已经投出去的（已投出 / HR 回了 /
@@ -140,7 +123,7 @@ export function DeliveryTaskList({
               <li key={task.id} className="rounded-xl border border-card-border bg-card px-3 py-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-black">{task.label}</span>
-                  <span className="rounded-full bg-secondary px-2 py-1 text-[11px] font-black text-primary">{taskStatusLabel(task.status)}</span>
+                  <span className="rounded-full bg-secondary px-2 py-1 text-[11px] font-black text-primary">{deliveryTaskStatusText(task.status)}</span>
                 </div>
                 {(task.status === 'running' || task.status === 'paused' || task.status === 'stopping') && (
                   <div className="mt-2 flex flex-wrap gap-2">
@@ -243,6 +226,12 @@ export function DeliveryTaskList({
                 </div>
                 <p className="mt-1 text-xs text-muted">{jobFlow(job)}{when ? ` · ${when}` : ''}</p>
                 {result.detail && <p className="mt-1 text-sm leading-6 text-muted">{result.detail}</p>}
+                {result.rawDetail && (
+                  <details className="mt-1 text-xs text-muted">
+                    <summary className="cursor-pointer font-bold">查看原始错误</summary>
+                    <pre className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-card p-2">{result.rawDetail}</pre>
+                  </details>
+                )}
                 {job.status === 'error' && (
                   <p className="mt-1 text-xs text-primary">
                     去<Link to="/" className="font-bold underline">首页“这几个没投出去”</Link>那里再发一次，或者不要了。

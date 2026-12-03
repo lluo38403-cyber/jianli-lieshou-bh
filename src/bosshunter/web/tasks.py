@@ -258,6 +258,12 @@ class WorkbenchTaskRunner:
             task.pause_requested.clear()
             task.status = "stopping"
             task.stop_reason = reason
+            # v60：停下时立刻清掉等待倒计时快照——以前 stop() 只改状态，
+            # progress.wait 留在快照里，首页倒计时在任务停了之后还继续转；
+            # 执行器自己调 _record_wait_progress(task, None) 的路径还在，
+            # 这里是兜底（执行器没走到那一步时也不留残影）。
+            if isinstance(task.progress, dict):
+                task.progress.pop("wait", None)
             if reason and (not task.logs or task.logs[-1] != reason):
                 task.logs.append(reason)
             task.updated_at = datetime.now().isoformat(timespec="seconds")

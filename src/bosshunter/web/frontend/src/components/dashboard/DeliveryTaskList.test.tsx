@@ -101,6 +101,33 @@ describe('DeliveryTaskList', () => {
     expect(screen.queryByText('运行全流程')).toBeNull()
   })
 
+  it('a newer non-delivery task also covers the previous completed delivery task (v60)', () => {
+    // v60 图2：新任务是打分/采集时，旧的已投完卡片也要藏——v57 只认
+    // 前面有投递类任务，这条就漏过去了。
+    renderList(
+      [
+        buildTask({ id: 'task-score', mode: 'score', label: '打分', status: 'running', logs: [] }),
+        buildTask({ id: 'task-old', label: '运行全流程', status: 'completed', logs: [] }),
+      ],
+      [],
+    )
+    expect(screen.queryByText('运行全流程')).toBeNull()
+  })
+
+  it('shows an English job error only as a Chinese inline note with the raw text folded away (v60)', () => {
+    renderList(
+      [buildTask({ status: 'completed', metrics: { send_requested: 1, send_success: 0, send_failed: 1, send_deferred: 0 } })],
+      [
+        buildJob({ id: 'job-error', company: '失败公司', status: 'error', last_error: 'ConnectionError: timeout after 30s', step_action: 'error', step_created_at: '2026-12-03 19:02:00' }),
+      ],
+    )
+    expect(screen.getByText('原因见任务日志')).toBeTruthy()
+    expect(screen.getByText('查看原始错误')).toBeTruthy()
+    // 行内那句只写中文兜底，原串只在“查看原始错误”折叠里。
+    expect(screen.getByText('原因见任务日志').textContent).toBe('原因见任务日志')
+    expect(screen.getByText('查看原始错误').closest('details')?.textContent).toContain('ConnectionError: timeout after 30s')
+  })
+
   it('a single completed task still shows until a newer task starts (v57 图7)', () => {
     renderList(
       [buildTask({ id: 'task-done', label: '运行全流程', status: 'completed', logs: [] })],

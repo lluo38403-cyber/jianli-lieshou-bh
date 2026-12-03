@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ScoringProgress } from './ScoringProgress'
 import { Button } from '@/components/ui/button'
 import { ModalPortal } from '@/components/ui/modal-portal'
+import { formatReasonCode } from '@/lib/taskReason'
 
 type ScoreScope = 'pending' | 'failed' | 'selected' | 'all_scored'
 
@@ -240,7 +241,7 @@ export function ScoreJobsDialog({ open, selectedJobIds, onClose, onStart }: Scor
             <div key={run.id} className="rounded-2xl border border-card-border bg-surface p-3 text-sm">
               <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-black">{run.status === 'running' ? '正在打分' : '先停下了'} · 还剩 {run.remaining_job_ids.length} 个岗位</span><div className="flex gap-2">{run.status === 'running' && <Button variant="secondary" size="sm" onClick={() => void runAction(run, 'pause')}>暂停</Button>}{run.recoverable && <Button size="sm" onClick={() => void runAction(run, 'resume')}>继续</Button>}<Button variant="ghost" size="sm" onClick={() => void runAction(run, 'end')}>结束</Button></div></div>
               <ScoringProgress metrics={run.progress} status={run.status} />
-              {run.pause_reason && <p className="mt-1 text-xs text-muted">{run.pause_reason}</p>}
+              {run.pause_reason && <p className="mt-1 text-xs text-muted">{formatReasonCode(run.pause_reason) || '打分先停下了'}</p>}
             </div>
           ))}
           {runsError && <p className="text-sm text-danger" role="status">{runsError}</p>}

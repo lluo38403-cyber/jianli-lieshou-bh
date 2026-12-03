@@ -433,10 +433,11 @@ export function useUpdate() {
   /**
    * 一键更新的守卫：换版会重启程序、停掉进行中的任务，不能在投递
    * 跑到一半时悄悄换掉。查 GET /api/workbench 的任务——“在跑”的
-   * 判定跟 DashboardPage 一样：status 是 running 或 stopping。
-   * tasks 列表和单个 task 都看（后端两个字段都给）；查不到状态
-   * （请求失败、响应读不懂、两个字段都没有）也当有任务在跑处理，
-   * 一律不自动换，停在 ready 等用户自己挑时间点。
+   * 判定跟 tasks.py 的 ACTIVE_STATUSES 一样：running、paused 或
+   * stopping。paused 也算在内：它还占着浏览器和队列，换版会把它
+   * 正在等的活儿打断。tasks 列表和单个 task 都看（后端两个字段
+   * 都给）；查不到状态（请求失败、响应读不懂、两个字段都没有）
+   * 也当有任务在跑处理，一律不自动换，停在 ready 等用户自己挑时间点。
    */
   const canAutoApply = useCallback(async (): Promise<boolean> => {
     try {
@@ -452,7 +453,7 @@ export function useUpdate() {
         ...(tasksKnown ? data.tasks! : []),
         ...(data?.task && typeof data.task === 'object' ? [data.task] : []),
       ]
-      return !candidates.some((t) => t?.status === 'running' || t?.status === 'stopping')
+      return !candidates.some((t) => t?.status === 'running' || t?.status === 'paused' || t?.status === 'stopping')
     } catch {
       return false
     }

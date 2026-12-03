@@ -262,6 +262,65 @@ const emptyWorkbench: WorkbenchData = {
   delivery_jobs: [],
 }
 
+/** v60：三页（首页 / 找工作 / 投递跟进）各建一个 useDashboard 实例、
+ * 各自轮询，同一时刻看到的快照天然差 0–5 秒。改成模块级共享：
+ * 1.5 秒内的快照直接复用，在途的请求只发一次——三页读到的是同一份
+ * 数据、同一个时刻。共享请求不挂任何实例的 AbortController，实例
+ * 卸载只影响自己是否采用结果，不会掐断别的实例在等的那次请求。 */
+let sharedWorkbench: { data: WorkbenchData; at: number } | null = null
+let sharedWorkbenchInflight: Promise<WorkbenchData> | null = null
+
+async function fetchSharedWorkbench(onRetry: () => void, force = false): Promise<WorkbenchData> {
+  const now = Date.now()
+  // force（手动刷新、改动后的刷新）跳过 1.5 秒复用、必定重新拉；但在途
+  // 的请求仍只发一次——正在飞的那次本来就是新鲜的，没必要再发一遍。
+  if (!force && sharedWorkbench && now - sharedWorkbench.at < 1500) return sharedWorkbench.data
+  if (!sharedWorkbenchInflight) {
+    const controller = new AbortController()
+    const timeout = window.setTimeout(() => controller.abort(), 15000)
+    const pending = (async () => {
+      try {
+        const res = await fetchWithRetry('/api/workbench', { cache: 'no-store' as const }, { signal: controller.signal, timeoutMs: 8000, retries: 3, onRetry })
+        if (!res.ok) {
+          if (res.status >= 500) throw new Error('SERVICE_NOT_READY')
+          throw new Error('没读到数据')
+        }
+        const data = (await readJsonWithTimeout(res)) as WorkbenchData
+        sharedWorkbench = { data, at: Date.now() }
+        return data
+      } finally {
+        window.clearTimeout(timeout)
+      }
+    })()
+    sharedWorkbenchInflight = pending.finally(() => {
+      sharedWorkbenchInflight = null
+    })
+  }
+  return sharedWorkbenchInflight
+}
+
+/** 仅供测试：清掉模块级共享快照（vitest 同文件内各用例共用模块实例，
+ * 不清会在用例之间漏进上一个用例的快照）。生产代码不要调。 */
+export function __resetSharedWorkbenchForTests(): void {
+  sharedWorkbench = null
+  sharedWorkbenchInflight = null
+}
+
+/** v60：启动/停下/暂停/继续后的乐观更新，以前只写 task 和 last_task，
+ * tasks[] 要等下一轮 poll 才变——启动瞬间首页已切新任务，跟进页列表
+ * 还拿着旧 tasks[]，三页必然不一致。同步改写 tasks[] 里同 id 的条目
+ *（新任务则插到最前面），下一轮 poll 再用实测值覆盖。 */
+function upsertTaskSnapshot(tasks: WorkbenchTask[] | undefined, task: WorkbenchTask): WorkbenchTask[] {
+  const list = tasks ?? []
+  const index = list.findIndex(item => item.id === task.id)
+  if (index >= 0) {
+    const next = list.slice()
+    next[index] = task
+    return next
+  }
+  return [task, ...list]
+}
+
 type DashboardDataScope = 'workbench' | 'jobs' | 'monitor' | 'all'
 
 export function useDashboard(scope: DashboardDataScope = 'all') {
@@ -275,6 +334,9 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
   const [refreshing, setRefreshing] = useState(false)
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null)
   const refreshingRef = useRef<AbortController | null>(null)
+  /** v60：见 fetchAll——轮询 tick 在请求在飞时不再丢弃，而是记一笔，等本轮回来后马上补一轮。
+   * null=没记，false=记了一轮普通 tick，true=记了一轮强制刷新（手动/改动后），补的那轮跟着强制。 */
+  const pendingRefreshRef = useRef<boolean | null>(null)
   /** 手动刷登录态（只刷这一格，不走整页 refresh）：正在跑的请求、以及
    * 最近一次刷出的新值——轮询回来的旧库值不能把它盖回去，要等巡检
    * 把同样结果写库（checked_at 更新）后才由库值接管。 */
@@ -334,8 +396,18 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     }))
   }, [])
 
-  const fetchAll = useCallback(async () => {
-    if (refreshingRef.current) return
+  /** force=true：手动刷新（“刷新一下”按钮、确认投递后）或改动后的刷新
+   * （启动/停下/暂停/继续/改状态后）——跳过共享快照的 1.5 秒复用，必定
+   * 重新拉；轮询 tick（force=false）才复用快照、三页读同一份数据。 */
+  const fetchAll = useCallback(async (force = false) => {
+    // v60：上一轮请求还在飞时，本轮 tick 不再直接丢弃（以前启动任务
+    // 后的那次刷新经常这样被静默丢掉，三页要等下一轮 poll 才一致），
+    // 而是记一笔、等本轮回来后马上补一轮（见 finally）。强制刷新也
+    // 记下来，补的那轮跟着强制——不然补的那轮会拿刚飞完那次的旧快照。
+    if (refreshingRef.current) {
+      pendingRefreshRef.current = pendingRefreshRef.current === true || force
+      return
+    }
     const controller = new AbortController()
     refreshingRef.current = controller
     const timeout = window.setTimeout(() => controller.abort(), 15000)
@@ -349,21 +421,20 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       // 读请求走统一重试：本地服务没起来（联不上/5xx）时指数退避再试，
       // 每次尝试单独 8 秒超时；整个 fetchAll 仍有 15 秒的外层上限兜底。
       const retryOptions = { signal: controller.signal, timeoutMs: 8000, retries: 3, onRetry: markWaiting }
-      const [workbenchRes, historyRes] = await Promise.all([
-        needsWorkbench ? fetchWithRetry('/api/workbench', { cache: 'no-store' as const }, retryOptions) : Promise.resolve(null),
+      // v60：workbench 走模块级共享快照（fetchSharedWorkbench）——
+      // 首页 / 找工作 / 投递跟进三个实例读到的是同一份数据、同一个时刻。
+      // history 仍是各实例自己拉（scope 不同，参数不同）。
+      const [workbenchData, historyRes] = await Promise.all([
+        needsWorkbench ? fetchSharedWorkbench(markWaiting, force) : Promise.resolve(undefined),
         needsHistory ? fetchWithRetry('/api/history?limit=50&include_unresolved=1&include_monitor_conversations=1', { cache: 'no-store' as const }, retryOptions) : Promise.resolve(null),
       ])
-      if ((workbenchRes && !workbenchRes.ok) || (historyRes && !historyRes.ok)) {
+      if (historyRes && !historyRes.ok) {
         // 5xx 是本地服务那边的问题（重试已耗尽），按没起来处理；
         // 4xx 是业务错误，不当成服务没起来。
-        const status = (workbenchRes && !workbenchRes.ok ? workbenchRes.status : historyRes?.status) ?? 0
-        if (status >= 500) throw new Error('SERVICE_NOT_READY')
+        if (historyRes.status >= 500) throw new Error('SERVICE_NOT_READY')
         throw new Error('没读到数据')
       }
-      const [workbenchData, historyData] = await Promise.all([
-        workbenchRes ? readJsonWithTimeout(workbenchRes) : Promise.resolve(undefined),
-        historyRes ? readJsonWithTimeout(historyRes) : Promise.resolve(undefined),
-      ])
+      const historyData = historyRes ? await readJsonWithTimeout(historyRes) : undefined
 
       if (controller.signal.aborted || refreshingRef.current !== controller) return
 
@@ -404,6 +475,13 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
         setRefreshing(false)
         setLoading(false)
         firstLoadRef.current = false
+        // v60：fetchAll 开头记下的那笔刷新，在这里补上（只补一轮；
+        // 补的那轮里又有 tick 到来时再记一笔，不会无限循环）。
+        if (pendingRefreshRef.current !== null) {
+          const forceNext = pendingRefreshRef.current
+          pendingRefreshRef.current = null
+          void fetchAll(forceNext)
+        }
       }
     }
   }, [scope, markWaiting, clearLoginRefreshErrorOnFreshStates])
@@ -537,7 +615,7 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       const data = await res.json().catch(() => ({}))
       throw new Error(data.error || '状态没改成')
     }
-    await fetchAll()
+    await fetchAll(true)
   }, [fetchAll])
 
   const startTask = async (mode: 'full' | 'collect' | 'score' | 'rescore' | 'greet' | 'monitor' | 'deliver', options?: Record<string, unknown>) => {
@@ -562,8 +640,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       throw new Error([data.error || '没启动', details].filter(Boolean).join('：'))
     }
     const task = await readJsonWithTimeout(res) as WorkbenchTask
-    setWorkbench(prev => ({ ...prev, task, last_task: task }))
-    void fetchAll()
+    setWorkbench(prev => ({ ...prev, task, last_task: task, tasks: upsertTaskSnapshot(prev.tasks, task) }))
+    void fetchAll(true)
     return task
   }
 
@@ -574,8 +652,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       throw new Error(data.error || '没停下来')
     }
     const task = await res.json() as WorkbenchTask
-    setWorkbench(prev => ({ ...prev, task, last_task: task }))
-    void fetchAll()
+    setWorkbench(prev => ({ ...prev, task, last_task: task, tasks: upsertTaskSnapshot(prev.tasks, task) }))
+    void fetchAll(true)
     return task
   }
 
@@ -586,8 +664,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       throw new Error(data.error || '没暂停')
     }
     const task = await res.json() as WorkbenchTask
-    setWorkbench(prev => ({ ...prev, task, last_task: task }))
-    void fetchAll()
+    setWorkbench(prev => ({ ...prev, task, last_task: task, tasks: upsertTaskSnapshot(prev.tasks, task) }))
+    void fetchAll(true)
     return task
   }
 
@@ -602,8 +680,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       throw new Error(data.error || '没继续')
     }
     const task = await res.json() as WorkbenchTask
-    setWorkbench(prev => ({ ...prev, task, last_task: task }))
-    void fetchAll()
+    setWorkbench(prev => ({ ...prev, task, last_task: task, tasks: upsertTaskSnapshot(prev.tasks, task) }))
+    void fetchAll(true)
     return task
   }
 
@@ -613,7 +691,7 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
       const data = await res.json().catch(() => ({}))
       throw new Error(data.error || '没能继续投递')
     }
-    await fetchAll()
+    await fetchAll(true)
   }, [fetchAll])
 
   useEffect(() => {
@@ -652,6 +730,9 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     suspended_platforms: workbench.send_quota?.suspended_platforms ?? [],
   }
 
+  /** 手动刷新：跳过共享快照的 1.5 秒复用，必定重新拉（见 fetchAll 的 force）。 */
+  const refresh = useCallback(() => fetchAll(true), [fetchAll])
+
   return {
     workbench,
     verification,
@@ -662,7 +743,8 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     waitingForService,
     refreshing,
     lastRefreshedAt,
-    refresh: fetchAll,
+    refresh,
+
     applyPlatformLoginStates,
     refreshPlatformLogin,
     platformLoginRefreshing,

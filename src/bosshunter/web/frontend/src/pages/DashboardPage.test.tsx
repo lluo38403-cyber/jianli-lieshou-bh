@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter } from 'react-router-dom'
 import DashboardPage from './DashboardPage'
 import { UpdateProvider } from '@/hooks/useUpdate'
-import type { WorkbenchTask } from '@/hooks/useDashboard'
+import { __resetSharedWorkbenchForTests, type WorkbenchTask } from '@/hooks/useDashboard'
 
 let workbenchPayload: Record<string, unknown> = {}
 let stopResponse: () => Response = () => jsonResponse({})
@@ -164,6 +164,9 @@ describe('DashboardPage workbench task panel', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+    // v60：清掉模块级共享快照——同文件内各用例共用模块实例，不清会在
+    // 用例之间漏进上一个用例的快照（1.5 秒复用）。
+    __resetSharedWorkbenchForTests()
   })
 
   it('starts an interactive guide from an empty workbench and reuses preflight', async () => {
@@ -587,6 +590,8 @@ describe('DashboardPage scoring dialog confirm behaviour', () => {
     cleanup()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+    // v60：清掉模块级共享快照（见 164 行同款注释）。
+    __resetSharedWorkbenchForTests()
   })
 
   async function openScoringDialog() {
@@ -880,6 +885,8 @@ describe('DashboardPage persisted preflight and platform login status', () => {
     cleanup()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+    // v60：清掉模块级共享快照（见 164 行同款注释）。
+    __resetSharedWorkbenchForTests()
   })
 
   it('reuses the last preflight result instead of showing “not checked yet”', async () => {
@@ -1048,6 +1055,8 @@ describe('DashboardPage survives a hanging browser diagnostics request', () => {
     if (originalImpl) fetchMock.mockImplementation(originalImpl)
     cleanup()
     vi.unstubAllGlobals()
+    // v60：清掉模块级共享快照（见 164 行同款注释）。
+    __resetSharedWorkbenchForTests()
   })
   it('renders the workbench even when diagnostics never answers', async () => {
     render(<UpdateProvider><DashboardPage view="workbench" /></UpdateProvider>)
@@ -1075,6 +1084,8 @@ describe('DashboardPage manual update check (v29)', () => {
     if (originalImpl) fetchMock.mockImplementation(originalImpl)
     cleanup()
     vi.unstubAllGlobals()
+    // v60：清掉模块级共享快照（见 164 行同款注释）。
+    __resetSharedWorkbenchForTests()
   })
 
   it('手动检查没查到：留“没查到，点再试一次。”+ 再试一次按钮，点它能再查', async () => {
@@ -1120,6 +1131,9 @@ describe('DashboardPage delivery follow-up (v33 task 1)', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+    // v60：清掉模块级共享快照——同文件内各用例共用模块实例，不清会在
+    // 用例之间漏进上一个用例的快照（1.5 秒复用）。
+    __resetSharedWorkbenchForTests()
   })
 
   function stubMonitorFetch() {

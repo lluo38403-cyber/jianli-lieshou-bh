@@ -17,7 +17,10 @@ export function greetPauseReasonLabel(reason: unknown): string {
   if (!raw) return ''
   const kindMatch = raw.match(/\(([a-z_]+)(?:\s*,\s*status=\d+)?\)\s*$/)
   const kind = kindMatch?.[1]
-  return (kind && GREET_PAUSE_REASON_LABELS[kind]) || raw
+  // v60：不认的 kind 不再原样回吐 raw——raw 里可能是英文技术串
+  // （如 "… (token_quota, status=402)" 之外的原串）；调用方已经
+  // 在空串时兜底“打分服务出了点问题”，所以这里回空串即可。
+  return (kind && GREET_PAUSE_REASON_LABELS[kind]) || ''
 }
 
 export function describeGreetTaskOutcome(task: WorkbenchTask): string {

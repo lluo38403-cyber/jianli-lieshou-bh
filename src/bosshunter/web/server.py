@@ -1658,7 +1658,11 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 			_log(task, f"{paused_count} 个岗位本轮未执行，已保留在“待发送招呼语”")
 
 	stop_reason = report.get("stop_reason")
-	if stop_reason:
+	# v60：先到先得——本轮之前已经写进来的中文停止原因（比如平台风险
+	# 冷却、采集技术中断）不能再被这一轮的英文码盖掉；以前这里无条件
+	# 覆盖，先写好的中文原因会被后面的 daily_limit/stopped 之类顶掉，
+	# 首页和跟进页看到的原因就不一样。
+	if stop_reason and not task.stop_reason:
 		task.stop_reason = str(stop_reason)
 	if stop_reason in {"captcha", "rate_limit", "blocked", "consecutive_errors"}:
 		reason_labels = {

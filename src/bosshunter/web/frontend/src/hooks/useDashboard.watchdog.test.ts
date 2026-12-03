@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook } from '@testing-library/react'
-import { useDashboard } from './useDashboard'
+import { useDashboard, __resetSharedWorkbenchForTests } from './useDashboard'
 
 /** fetchWithRetry 本身永远不返回：骨架屏只能靠 20 秒兜底撤掉。 */
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -13,6 +13,8 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  // v60：清掉模块级共享快照（同文件内各用例共用模块实例）。
+  __resetSharedWorkbenchForTests()
 })
 
 describe('useDashboard loading watchdog', () => {

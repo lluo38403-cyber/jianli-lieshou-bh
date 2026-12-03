@@ -37,7 +37,8 @@ import { InterviewPreparation } from '@/components/jobs/InterviewPreparation'
 import { parseHistoryDetail } from '@/lib/historyDetail'
 import { fetchWithRetry, isAbortError, withTimeout } from '@/lib/api'
 import { PLATFORM_LABELS, PLATFORM_IDS, openPlatformLogin, openPlatformPage, portMismatchNote, type PlatformId } from '@/lib/platforms'
-import { formatStopReason } from '@/lib/taskReason'
+import { formatStopReason, formatReasonCode, formatJobError } from '@/lib/taskReason'
+import { taskStatusText, taskStatusClass, deliveryTaskStatusText, latestDeliveryTask } from '@/lib/taskStatus'
 import { applyResumeOutcome } from '@/lib/resumeOutcome'
 import { derivePlatformLoginStates } from '@/lib/platformLogin'
 import {
@@ -86,9 +87,13 @@ const TASK_STAGE_LABELS: Array<{ match: string; label: string }> = [
 
 function currentTaskStage(task: WorkbenchTask) {
   const session = task.progress?.session
-  if (session) {
+  // v60：session 分支以前没有任何状态门控——终态任务只要快照里还留
+  // 着 session，阶段行就继续显示“第 N 轮 · …”，读起来像还在跑。
+  // 和打分分支一样，只在 running/stopping 时显示；终态走下面的状态行。
+  if (session && ['running', 'stopping'].includes(task.status)) {
     const phase = ({ collecting: '正在找', waiting_round: '歇一会儿', waiting_quota: '等明天额度', waiting_risk: '先冷静一下', waiting_retry: '等它恢复', waiting_user: '等你处理', finished: '这轮结束了' } as Record<string, string>)[session.phase] || session.phase
-    return `第 ${session.round} 轮 · ${phase}${session.reason_code ? ` · ${session.reason_code}` : ''}${session.next_wake_at ? ` · 最早恢复 ${new Date(session.next_wake_at).toLocaleString()}` : ''}`
+    const reasonText = formatReasonCode(session.reason_code)
+    return `第 ${session.round} 轮 · ${phase}${reasonText ? ` · ${reasonText}` : ''}${session.next_wake_at ? ` · 最早恢复 ${new Date(session.next_wake_at).toLocaleString()}` : ''}`
   }
   const scoringCurrent = task.progress?.scoring_current
   if (scoringCurrent?.length && ['running', 'stopping'].includes(task.status)) {
@@ -120,25 +125,16 @@ function currentTaskStage(task: WorkbenchTask) {
   }
   if (task.status === 'running') return `${task.label}正在开始`
   if (task.status === 'stopping') return `${task.label}正在停下`
+  if (task.status === 'paused') return `${task.label}先停下了`
   if (task.status === 'completed') return `${task.label}已经做完了`
   if (task.status === 'stopped') return `${task.label}已经停了`
   if (task.status === 'failed') return `${task.label}这次没跑成`
   return `${task.label}不知道现在什么状态`
 }
 
-function taskStatusText(status: string) {
-  if (status === 'failed') return '这次没跑成'
-  if (status === 'completed') return '已经结束了'
-  if (status === 'stopped') return '已经停了'
-  if (status === 'stopping') return '正在停下'
-  return '正在跑'
-}
-
-function taskStatusClass(status: string) {
-  if (status === 'failed') return 'border-danger-border bg-danger-soft'
-  if (status === 'completed' || status === 'stopped') return 'border-card-border bg-card'
-  return 'border-primary/20 bg-secondary'
-}
+// v60：状态文案/样式收进 lib/taskStatus（首页、跟进页、找工作页、
+// 更新守卫共用同一份定义），这里不再各自定义。taskStatusText 里
+// paused 是“先停下了”，不再掉进“正在跑”。
 
 function taskStatusTitle(status: string) {
   if (status === 'completed' || status === 'stopped') return '上次任务怎么样'
@@ -155,6 +151,34 @@ function taskStopReasonLabel(reason?: string, dailyLimit?: number | null) {
       : '今天能投的数量用完了，没投的岗位都留着；明天额度恢复了再投。'
   }
   return formatStopReason(reason, dailyLimit).text
+}
+
+/** v60：停止原因卡片的底色跟着原因的语气走（formatStopReason 的 tone），
+ * 以前首页一律中性底色，风控/熔断类原因在跟进页是红色、首页却不红。
+ * daily_limit → 警告底（tone 里没有 warning 档，沿用 v59 首页特判），
+ * blocked/captcha 等 error → 红底，其他 → 中性底。 */
+function stopReasonToneClass(reason: string | undefined, dailyLimit: number | null): string {
+  if (!reason) return 'bg-secondary text-primary'
+  if (reason === 'daily_limit') return 'border border-warning-border bg-warning-soft text-warning-strong'
+  if (formatStopReason(reason, dailyLimit).tone === 'error') return 'border border-danger-border bg-danger-soft text-danger'
+  return 'bg-secondary text-primary'
+}
+
+/** v60：send_errors 卡片里的失败原因——英文技术串不直显，行内只放中文，
+ * 原串折叠在“查看原始错误”里（和投递跟进页同一份口径）。 */
+function SendErrorReason({ error }: { error?: string | null }) {
+  const shown = formatJobError(error || '')
+  return (
+    <>
+      <div className="mt-1 text-xs text-danger">没发出去的原因：{shown.inline || '发失败了，等着再试'}</div>
+      {shown.raw && (
+        <details className="mt-1 text-xs text-muted">
+          <summary className="cursor-pointer font-bold">查看原始错误</summary>
+          <pre className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-card p-2">{shown.raw}</pre>
+        </details>
+      )}
+    </>
+  )
 }
 
 /**
@@ -1442,7 +1466,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
         <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2 className="text-lg font-bold tracking-tight">今天要做的事</h2>
           <div className="flex items-center gap-2 text-xs text-muted">
-            <span className="mr-1 hidden sm:inline">{activeTask ? `${activeTask.label}中` : '现在没事做'}</span>
+            <span className="mr-1 hidden sm:inline">{activeTask?.status === 'running' ? `${activeTask.label}中` : '现在没事做'}</span>
             {/* 常驻检查入口：引导区只在漏斗为空时显示，这一份一直都在，
                 和引导区里的是同一个动作（runStandalonePreflight），不另起流程；
                 新手引导最后一步的 data-tour 锚点也在这一份上。 */}
@@ -1581,8 +1605,8 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
                 {visibleTask.deadline_at && <span className="text-muted">截止 {new Date(visibleTask.deadline_at).toLocaleString('zh-CN', { hour12: false })}</span>}
               </div>
               <TaskPhaseProgress task={visibleTask} />
-              {/* v54 图10：正在等待时在这里显示 MM:SS 倒计时 + 跳过等待。 */}
-              {visibleTask.progress?.wait && (
+              {/* v54 图10：正在等待时在这里显示 MM:SS 倒计时 + 跳过等待。v60：只在 running 时显示——任务结束了还留着 wait 快照时，倒计时不能再转。 */}
+              {visibleTask.status === 'running' && visibleTask.progress?.wait && (
                 <div className="mt-3">
                   <WaitCountdown
                     wait={visibleTask.progress.wait}
@@ -1633,7 +1657,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
               </div>
             )}
             {visibleTask.stop_reason && (
-              <div className={`mt-3 rounded-2xl px-3 py-3 text-sm ${visibleTask.stop_reason === 'daily_limit' ? 'border border-warning-border bg-warning-soft text-warning-strong' : 'bg-secondary text-primary'}`}>
+              <div className={`mt-3 rounded-2xl px-3 py-3 text-sm ${stopReasonToneClass(visibleTask.stop_reason, Number(visibleTask.metrics?.send_daily_limit) || null)}`}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="font-black">{visibleTask.stop_reason === 'daily_limit' ? '这次没发出去' : '任务说明'}</div>
@@ -1803,7 +1827,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2 font-black"><span>{job.company}｜{job.title}</span><OutsourcingBadge job={job} /></div>
-                    <div className="mt-1 text-xs text-danger">没发出去的原因：{job.last_error || '发失败了，等着再试'}</div>
+                    <SendErrorReason error={job.last_error} />
                   </div>
                   <span className="rounded-full bg-danger-soft px-2 py-1 text-[11px] font-black text-danger">没发出去</span>
                 </div>
@@ -1963,7 +1987,7 @@ function CollectionProgressPanel({ progress, onRetryCollection }: { progress: Co
               <span className="text-muted">{state.status === 'queued' ? '等前面的平台找完' : `${state.city || '这个城市还没开始'} · ${state.keyword || '这个词还没开始'} · 第 ${state.page || 0}/${state.max_pages || 0} 页`}</span>
             </div>
             <p className="text-muted">看了 {state.seen || 0} · 新增 {state.new} · 重复 {state.duplicate || 0} · 筛掉的 {state.filtered || 0} · 没看懂 {state.parse_failed || 0} · 没保存上 {state.save_failed || 0}</p>
-            {state.city_results && <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted">{Object.entries(state.city_results).map(([city, result]) => <span key={city}>{city}：新增 {result.new_total || 0} · {({ running: '采集中', completed_scope: '这轮找完了', partial: '找了一部分', interrupted: '中断' } as Record<string, string>)[result.status] || result.status}</span>)}</div>}
+            {state.city_results && <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-muted">{Object.entries(state.city_results).map(([city, result]) => <span key={city}>{city}：新增 {result.new_total || 0} · {({ running: '采集中', completed_scope: '这轮找完了', partial: '找了一部分', interrupted: '中断' } as Record<string, string>)[result.status] || '未知状态'}</span>)}</div>}
             {Number(state.filtered) > 0 && (
               <details className="mt-2 rounded-lg border border-card-border bg-secondary/40 p-2" open>
                 <summary className="cursor-pointer font-medium">筛掉的记录 · {state.filtered} 条</summary>
@@ -2001,7 +2025,7 @@ function CollectionProgressPanel({ progress, onRetryCollection }: { progress: Co
                 ) : <p className="mt-2 text-muted">这次没记下出问题的原因，老记录补不回来。</p>}
               </details>
             )}
-            {(state.message || state.reason_code) && !state.filter_records?.some(record => record.reason === state.message) && !state.error_records?.some(record => record.reason === state.message) && <p className="mt-1 break-words text-muted">{state.message?.replace(/；本轮新增 \d+ 条，读取 \d+ 条，重复 \d+ 条，过滤 \d+ 条，解析失败 \d+ 条，保存失败 \d+ 条$/, '') || state.reason_code}</p>}
+            {(state.message || state.reason_code) && !state.filter_records?.some(record => record.reason === state.message) && !state.error_records?.some(record => record.reason === state.message) && <p className="mt-1 break-words text-muted">{state.message?.replace(/；本轮新增 \d+ 条，读取 \d+ 条，重复 \d+ 条，过滤 \d+ 条，解析失败 \d+ 条，保存失败 \d+ 条$/, '') || formatReasonCode(state.reason_code)}</p>}
             {onRetryCollection && ['captcha', 'blocked', 'rate_limit'].includes(state.reason_code || '') && (
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <Button size="sm" variant="secondary" onClick={() => { void onRetryCollection() }}>立即重试（不等冷却）</Button>
@@ -2405,9 +2429,11 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   // 分数发光的门槛就是“多少分以上才投”：配置里改了阈值，发光跟着变。
   const scoreThreshold = typeof config?.scoring?.threshold === 'number' ? config.scoring.threshold : 60
   const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench, pauseTask, resumeTask, stopTask } = useDashboard('workbench')
-  const deliveryTask = deliveryWorkbench.task?.mode === 'deliver'
-    ? deliveryWorkbench.task
-    : deliveryWorkbench.last_task?.mode === 'deliver' ? deliveryWorkbench.last_task : null
+  // v60：找工作页的投递任务取最新的投递类任务（lib/taskStatus，和首页
+  // visibleTask、跟进页同一份口径）。以前只认 task/last_task 里
+  // mode==='deliver' 的那一个——任务在投递阶段时 status 还是 deliver，
+  // 但 full/monitor 任务投递中不认，就会出现“图1 在投、图3 没任务”。
+  const deliveryTask = latestDeliveryTask([deliveryWorkbench.task, deliveryWorkbench.last_task])
   // v56 图8-9：找工作页的任务控制——运行中的找工作/全流程任务在这里
   // 也能暂停/停下，和“投递跟进”页的卡片同一套接口、同一状态。
   const jobsActiveTask = deliveryWorkbench.task
@@ -2950,7 +2976,7 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
             <div className="flex flex-wrap items-center gap-2">
               <Link to="/monitor" className="rounded-full bg-primary px-3 py-1 text-xs font-black text-primary-foreground">去投递跟进看看</Link>
               <span className="rounded-full bg-secondary px-3 py-1 text-xs font-black text-primary">
-                {deliveryTask.status === 'running' ? '处理中' : deliveryTask.status === 'completed' ? '已完成' : deliveryTask.status === 'failed' ? '失败' : deliveryTask.status}
+                {deliveryTaskStatusText(deliveryTask.status)}
               </span>
             </div>
           </div>

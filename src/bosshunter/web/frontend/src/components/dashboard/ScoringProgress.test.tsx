@@ -35,9 +35,14 @@ describe('ScoringProgress', () => {
     expect(screen.getByText('已打 0 / 6 个 · 0%')).toBeTruthy()
   })
 
-  it.each(['failed', 'stopped', 'completed_with_errors'])('retains actual counters when %s', status => {
+  // v60：终态收敛——任务结束了进度条就满格（以前 failed/stopped/
+  // completed_with_errors 还停在 40% 的半截条上，看着像还在跑），
+  // 计数照实留（已打 4 / 10 个），百分比文案不再写。
+  it.each(['failed', 'stopped', 'completed_with_errors'])('converges to full width at terminal state when %s', status => {
     render(<ScoringProgress status={status} metrics={{ ai_total: 10, ai_completed: 4 }} />)
-    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('40')
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('100')
+    expect(screen.getByText('已打 4 / 10 个')).toBeTruthy()
+    expect(screen.queryByText(/40%/)).toBeNull()
     expect(screen.getByRole('progressbar').getAttribute('aria-valuetext')).not.toContain('评分中')
   })
 
@@ -133,5 +138,33 @@ describe('TaskPhaseProgress', () => {
     }} />)
     expect(screen.getByRole('progressbar', { name: '打分进度' })).toBeTruthy()
     expect(screen.getByText('已打 4 / 10 个 · 40%')).toBeTruthy()
+  })
+
+  it('converges the delivery bar to full width when the task ends at daily_limit (v60)', () => {
+    // 达上限停下时 sent<total 是常态：以前那条半截蓝条就是这么来的。
+    render(<TaskPhaseProgress task={{
+      ...baseTask, mode: 'full', status: 'completed', stop_reason: 'daily_limit',
+      metrics: { ai_total: 100, ai_completed: 100, send_requested: 80, send_success: 40 },
+      progress: { phase: 'delivering', deliver: { sent: 40, failed: 2, total: 80 } },
+    }} />)
+    expect(screen.getByRole('progressbar', { name: '投递进度' }).getAttribute('aria-valuenow')).toBe('100')
+    expect(screen.getByText('已投 40 / 80 个')).toBeTruthy()
+    expect(screen.queryByText(/50%/)).toBeNull()
+  })
+
+  it('shows a terminal monitoring state instead of “still waiting” (v60)', () => {
+    const { rerender } = render(<TaskPhaseProgress task={{
+      ...baseTask, mode: 'full', status: 'completed',
+      metrics: { ai_total: 100, ai_completed: 100, send_success: 80 },
+      progress: { phase: 'monitoring' },
+    }} />)
+    expect(screen.getByText(/这轮看完了/)).toBeTruthy()
+    expect(screen.queryByText(/正在等 HR 回消息/)).toBeNull()
+    rerender(<TaskPhaseProgress task={{
+      ...baseTask, mode: 'full', status: 'failed',
+      metrics: { ai_total: 100, ai_completed: 100, send_success: 80 },
+      progress: { phase: 'monitoring' },
+    }} />)
+    expect(screen.getByText(/这次没看成/)).toBeTruthy()
   })
 })

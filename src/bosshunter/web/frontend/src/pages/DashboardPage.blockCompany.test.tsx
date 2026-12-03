@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import DashboardPage from './DashboardPage'
 import { UpdateProvider } from '@/hooks/useUpdate'
+import { __resetSharedWorkbenchForTests } from '@/hooks/useDashboard'
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -60,6 +61,8 @@ describe('岗位列表屏蔽公司', () => {
   afterEach(() => {
     cleanup()
     vi.unstubAllGlobals()
+    // v60：清掉模块级共享快照（同文件内各用例共用模块实例）。
+    __resetSharedWorkbenchForTests()
   })
 
   async function clickBlock() {
