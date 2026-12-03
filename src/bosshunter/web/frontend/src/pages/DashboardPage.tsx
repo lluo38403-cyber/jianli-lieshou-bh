@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useDashboard, type CollectionProgress, type DeliveryJob, type HistoryItem, type Job, type WorkbenchTask } from '@/hooks/useDashboard'
 import { useConfig } from '@/hooks/useConfig'
 import { useUpdateContext } from '@/hooks/useUpdate'
+import { ShowBrowserSwitch } from '@/components/dashboard/ShowBrowserSwitch'
 import { UpdateBanner } from '@/components/dashboard/UpdateBanner'
 import { UpdateModal } from '@/components/dashboard/UpdateModal'
 import { CHECK_UPDATE_EVENT } from '@/lib/updateEvents'
@@ -36,6 +37,8 @@ import { InterviewPreparation } from '@/components/jobs/InterviewPreparation'
 import { parseHistoryDetail } from '@/lib/historyDetail'
 import { fetchWithRetry, isAbortError, withTimeout } from '@/lib/api'
 import { PLATFORM_LABELS, PLATFORM_IDS, openPlatformLogin, openPlatformPage, portMismatchNote, type PlatformId } from '@/lib/platforms'
+import { formatStopReason } from '@/lib/taskReason'
+import { applyResumeOutcome } from '@/lib/resumeOutcome'
 import { derivePlatformLoginStates } from '@/lib/platformLogin'
 import {
   EMPTY_JOB_FILTERS,
@@ -142,10 +145,37 @@ function taskStatusTitle(status: string) {
   return '现在到哪一步了'
 }
 
-function taskStopReasonLabel(reason?: string) {
-  if (reason === 'daily_limit') return '今天能投的数量用完了，没投的岗位都留着；明天额度恢复了再投。'
-  if (reason === 'stopped') return '已经按你的要求停下了，没处理的岗位还在队列里留着。'
-  return reason
+function taskStopReasonLabel(reason?: string, dailyLimit?: number | null) {
+  if (!reason) return ''
+  // v59 supp3：和投递任务卡片同一份映射，内部英文码只显示中文。
+  // daily_limit 在首页沿用原来的说法（带“今天能投的数量用完了”）。
+  if (reason === 'daily_limit') {
+    return typeof dailyLimit === 'number' && dailyLimit > 0
+      ? `今天能投的数量用完了（上限 ${dailyLimit} 个/天），没投的岗位都留着；明天额度恢复了再投。`
+      : '今天能投的数量用完了，没投的岗位都留着；明天额度恢复了再投。'
+  }
+  return formatStopReason(reason, dailyLimit).text
+}
+
+/**
+ * v59 图3：“显示浏览器”开关拨动：先本地改值、再保存（服务端收到
+ * 就立刻按新值显/隐正在跑的窗口，不用等任务重开）；保存失败改回
+ * 去、不骗用户。
+ */
+async function applyShowBrowserChange(
+  next: boolean,
+  prev: boolean,
+  api: { updateConfig: (path: string, value: unknown) => void; saveConfig: () => Promise<boolean> },
+  setNotice: (text: string) => void,
+): Promise<void> {
+  api.updateConfig('ui.show_delivery_browser', next)
+  const ok = await api.saveConfig()
+  if (ok) {
+    setNotice(next ? '浏览器窗口已显示，可以看找工作、投递的过程了。' : '浏览器窗口已隐藏回后台，继续静默运行。')
+  } else {
+    api.updateConfig('ui.show_delivery_browser', prev)
+    setNotice('开关没改成，请稍后再试。')
+  }
 }
 
 function taskErrorFeedback(error: string, browserName = '浏览器') {
@@ -610,7 +640,10 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
   const [forceStopping, setForceStopping] = useState(false)
   const update = useUpdateContext()
   const auth = useAuth()
-  const { config } = useConfig()
+  const { config, updateConfig, saveConfig } = useConfig()
+  /** v59 图3：“显示浏览器”开关（默认关），拨一下立刻按新值显/隐正在跑的窗口。 */
+  const showBrowser = Boolean(config?.ui?.show_delivery_browser)
+  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfig }, setNotice) }
   const [updateNote, setUpdateNote] = useState('')
   /** 手动检查没查到时才 true：提示旁边出现“再试一次”按钮。 */
   const [updateCheckFailed, setUpdateCheckFailed] = useState(false)
@@ -1131,8 +1164,8 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
 
   const resumeDeliveryTask = async (taskId: string) => {
     try {
-      await resumeTask(taskId)
-      setNotice('已经继续投了。')
+      const result = await resumeTask(taskId)
+      await applyResumeOutcome(result, taskId, { stopTask, resumeTask, setNotice })
     } catch (err) {
       setNotice(err instanceof Error ? `没继续：${err.message}` : '没继续，请稍后再试。')
     }
@@ -1363,6 +1396,8 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
         skipWaitBusyId={skipWaitBusyId}
         onForceStopTask={() => { void forceStopTask() }}
         forceStopVisible={forceStopVisible}
+        showBrowser={showBrowser}
+        onShowBrowserChange={handleShowBrowserChange}
       />
     )
   }
@@ -1602,7 +1637,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="font-black">{visibleTask.stop_reason === 'daily_limit' ? '这次没发出去' : '任务说明'}</div>
-                    <div className="mt-1">{taskStopReasonLabel(visibleTask.stop_reason)}</div>
+                    <div className="mt-1">{taskStopReasonLabel(visibleTask.stop_reason, Number(visibleTask.metrics?.send_daily_limit) || null)}</div>
                   </div>
                   {visibleTask.stop_reason === 'daily_limit' && (
                     <Button size="sm" variant="secondary" onClick={() => { window.location.href = '/config' }}>
@@ -2363,7 +2398,10 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const [permanentDeleteIds, setPermanentDeleteIds] = useState<string[]>([])
   const [permanentDeleteAcknowledged, setPermanentDeleteAcknowledged] = useState(false)
   const { items, total, allTotal, cityOptions, loading, error, lastRefreshedAt: jobsRefreshedAt, refresh: refreshJobs } = useJobSearch(filters, page, pageSize, sortBy, sortOrder)
-  const { config } = useConfig()
+  const { config, updateConfig, saveConfig } = useConfig()
+  /** v59 图3：“显示浏览器”开关（默认关），拨一下立刻按新值显/隐正在跑的窗口。 */
+  const showBrowser = Boolean(config?.ui?.show_delivery_browser)
+  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfig }, setNotice) }
   // 分数发光的门槛就是“多少分以上才投”：配置里改了阈值，发光跟着变。
   const scoreThreshold = typeof config?.scoring?.threshold === 'number' ? config.scoring.threshold : 60
   const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench, pauseTask, resumeTask, stopTask } = useDashboard('workbench')
@@ -2868,8 +2906,10 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
       {notice && <div className="mb-4 rounded-xl bg-secondary px-4 py-3 text-sm text-primary">{notice}</div>}
       <div className="mb-3">
         <TaskPhaseProgress task={deliveryWorkbench.task || deliveryWorkbench.last_task} />
-        {/* v58 图5：“显示浏览器”开关已删，找工作、投递全程强制后台静默运行，不会弹出浏览器窗口。 */}
-        <p className="mt-2 text-xs text-muted">找工作和投递全程在后台静默运行，不会弹出浏览器窗口。</p>
+        {/* v59 图3：“显示浏览器”开关恢复了（默认关）：找工作、投递默认后台静默运行，打开开关能看到浏览器窗口、看过程。 */}
+        <div className="mt-2">
+          <ShowBrowserSwitch checked={showBrowser} onChange={handleShowBrowserChange} />
+        </div>
         {jobsTaskControllable && jobsActiveTask && (
           <div className="mt-2 flex flex-wrap gap-2">
             {jobsActiveTask.status === 'running' && (
@@ -2878,7 +2918,7 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
               </Button>
             )}
             {jobsActiveTask.status === 'paused' && (
-              <Button size="sm" onClick={() => { void resumeTask(jobsActiveTask.id).catch(err => setNotice(err instanceof Error ? `没继续：${err.message}` : '没继续，请稍后再试。')) }}>
+              <Button size="sm" onClick={() => { void (async () => { try { const result = await resumeTask(jobsActiveTask.id); await applyResumeOutcome(result, jobsActiveTask.id, { stopTask, resumeTask, setNotice }) } catch (err) { setNotice(err instanceof Error ? `没继续：${err.message}` : '没继续，请稍后再试。') } })() }}>
                 继续
               </Button>
             )}
@@ -3107,6 +3147,8 @@ function MonitorExecutionView({
   skipWaitBusyId,
   onForceStopTask,
   forceStopVisible,
+  showBrowser,
+  onShowBrowserChange,
 }: {
   history: HistoryItem[]
   refresh: () => Promise<void>
@@ -3126,6 +3168,9 @@ function MonitorExecutionView({
   skipWaitBusyId?: string | null
   onForceStopTask: () => void
   forceStopVisible: boolean
+  /** v59 图3：“显示浏览器”开关，透传给投递任务列表。 */
+  showBrowser?: boolean
+  onShowBrowserChange?: (checked: boolean) => void
 }) {
   const pendingReplies = uniqueLatestByJob(history.filter(item =>
     item.action === 'reply_pending' && !isReplyPendingResolved(item, history)
@@ -3298,6 +3343,8 @@ function MonitorExecutionView({
         skipWaitBusyId={skipWaitBusyId}
         onForceStop={onForceStopTask}
         forceStopVisible={forceStopVisible}
+        showBrowser={showBrowser}
+        onShowBrowserChange={onShowBrowserChange}
       />
       <div className="mb-4 flex flex-wrap gap-2">
         {[

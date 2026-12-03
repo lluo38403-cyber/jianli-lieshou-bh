@@ -15,7 +15,16 @@ import { roleCategory, searchRolePicks, type JobRolePick } from '@/lib/jobTaxono
  *   多个用逗号隔开；没选方向时按它搜，选了方向后它只做搜索种子。
  * 下拉是悬浮层（absolute + z-50），叠在下面的设置上面，不顶开文档流。
  * 下拉是内置的常用岗位表——招聘平台没有公开的类目接口，拉不到最新列表。
+ *
+ * v59 图1：同一串词绝不在两边各画一遍。方向标签和平台关键词是两份
+ * 列表，但用户手填的关键词、采集弹窗合并提交的关键词都可能和方向
+ * 同名（图1 的“国内电商运营、跨境电商运营、仓库管理员、物流专员”
+ * 就是这样各出现两次）。所以这里统一规范化去重：方向里已有的词不
+ * 再进关键词、关键词里已有的词不重复画；统计行按实际画出来的数量
+ * 计，和标签数一致。
  */
+const tagKey = (tag: string) => tag.trim().toLowerCase()
+
 export function RolePicker({
   keywords,
   onKeywordsChange,
@@ -37,9 +46,44 @@ export function RolePicker({
     () => searchRolePicks(query).filter(pick => !picked.has(pick.label)).slice(0, 8),
     [query, picked],
   )
+  /** v59 图1：标签比对只认去空白后的词，大小写不敏感（拉丁词）。 */
+  const directionLabels = useMemo(
+    () => new Set(value.map(pick => tagKey(pick.label)).filter(Boolean)),
+    [value],
+  )
+  /** 方向本身也去重：脏数据里同一方向存了两遍也只画一颗。 */
+  const dedupedValue = useMemo(() => {
+    const seen = new Set<string>()
+    return value.filter(pick => {
+      const key = tagKey(pick.label)
+      if (!key || seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }, [value])
+  /** 关键词里和方向同名的、自己重复的都不画；留原下标，点 × 才能删对那一颗。 */
+  const visibleKeywords = useMemo(() => {
+    const seen = new Set<string>()
+    const out: { keyword: string; index: number }[] = []
+    keywords.forEach((keyword, index) => {
+      const key = tagKey(keyword)
+      if (!key || directionLabels.has(key) || seen.has(key)) return
+      seen.add(key)
+      out.push({ keyword: keyword.trim(), index })
+    })
+    return out
+  }, [keywords, directionLabels])
 
   const addPick = (pick: JobRolePick) => {
-    onChange([...value, pick])
+    const key = tagKey(pick.label)
+    // 方向选进来时，关键词里同名的那颗清掉——方向和关键词同一串词
+    // 只留方向那颗，免得两边各画一遍。
+    if (keywords.some(keyword => tagKey(keyword) === key)) {
+      onKeywordsChange(keywords.filter(keyword => tagKey(keyword) !== key))
+    }
+    if (key && !dedupedValue.some(item => tagKey(item.label) === key)) {
+      onChange([...value, pick])
+    }
     setQuery('')
     setOpen(false)
     inputRef.current?.focus()
@@ -53,7 +97,10 @@ export function RolePicker({
     // 中英文逗号、顿号、分号都能切分（与 TagsInput 同一套切分）。
     const tags = query.split(/[,，、;；]/).map(tag => tag.trim()).filter(Boolean)
     if (!tags.length) return
-    onKeywordsChange([...new Set([...keywords, ...tags])])
+    // 已经是方向的词不再进关键词：同一串词只留一颗。
+    const fresh = tags.filter(tag => !directionLabels.has(tagKey(tag)))
+    const merged = [...new Set([...keywords, ...fresh])]
+    if (merged.length !== keywords.length) onKeywordsChange(merged)
     setQuery('')
     setOpen(false)
   }
@@ -67,7 +114,7 @@ export function RolePicker({
       <div className="flex items-start gap-2">
         <div className="relative min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-xl border border-card-border bg-surface px-3 py-2 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/30">
-            {value.map(pick => (
+            {dedupedValue.map(pick => (
               <span
                 key={pick.label}
                 title="岗位方向（全局）：选了之后只找这个方向里的岗位"
@@ -84,7 +131,7 @@ export function RolePicker({
                 </button>
               </span>
             ))}
-            {keywords.map((keyword, index) => (
+            {visibleKeywords.map(({ keyword, index }) => (
               <span
                 key={`${keyword}-${index}`}
                 title="关键词（仅本平台）"
@@ -126,17 +173,17 @@ export function RolePicker({
                   } else {
                     commitKeywords()
                   }
-                } else if (event.key === 'Backspace' && !query && (keywords.length > 0 || value.length > 0)) {
-                  if (keywords.length > 0) {
-                    removeKeyword(keywords.length - 1)
+                } else if (event.key === 'Backspace' && !query && (visibleKeywords.length > 0 || dedupedValue.length > 0)) {
+                  if (visibleKeywords.length > 0) {
+                    removeKeyword(visibleKeywords[visibleKeywords.length - 1].index)
                   } else {
-                    removePick(value[value.length - 1].label)
+                    removePick(dedupedValue[dedupedValue.length - 1].label)
                   }
                 } else if (event.key === 'Escape') {
                   setOpen(false)
                 }
               }}
-              placeholder={value.length === 0 && keywords.length === 0 ? '比如：电商，会下拉出国内电商运营、跨境电商运营、电商客服…' : '继续输关键词加方向…'}
+              placeholder={dedupedValue.length === 0 && visibleKeywords.length === 0 ? '比如：电商，会下拉出国内电商运营、跨境电商运营、电商客服…' : '继续输关键词加方向…'}
               className="min-w-[80px] flex-1 bg-transparent text-sm outline-none placeholder:text-muted"
               aria-label="想找的岗位输入"
             />
@@ -186,9 +233,9 @@ export function RolePicker({
         </button>
       </div>
       <p className="mt-1 text-xs text-muted">
-        {value.length === 0
+        {dedupedValue.length === 0
           ? '没选方向时按关键词搜，搜得宽；下拉里选了方向后只找这些方向里的岗位。'
-          : `已选 ${value.length} 个方向（全局）${keywords.length > 0 ? `、${keywords.length} 个关键词（仅本平台）` : ''}：搜岗和打分只认这些方向里的岗位。`}
+          : `已选 ${dedupedValue.length} 个方向（全局）${visibleKeywords.length > 0 ? `、${visibleKeywords.length} 个关键词（仅本平台）` : ''}：搜岗和打分只认这些方向里的岗位。`}
       </p>
     </div>
   )

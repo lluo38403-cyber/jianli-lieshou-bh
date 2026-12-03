@@ -143,6 +143,7 @@ def normalize_role_picks(config: dict) -> list[dict]:
     if not isinstance(picks, list):
         return []
     cleaned = []
+    seen_labels: set[str] = set()
     for pick in picks:
         if not isinstance(pick, dict):
             continue
@@ -152,7 +153,9 @@ def normalize_role_picks(config: dict) -> list[dict]:
             for keyword in (pick.get("keywords") or [])
             if isinstance(keyword, (str, int, float)) and str(keyword).strip()
         ]
-        if label and keywords:
+        # v59 图1：同一方向存了两遍只留第一颗，免得标题门和搜索词里重复出现。
+        if label and keywords and label.lower() not in seen_labels:
+            seen_labels.add(label.lower())
             cleaned.append({"label": label, "keywords": keywords})
     return cleaned
 

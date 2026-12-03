@@ -3,18 +3,36 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event, Lock, Thread, Timer
 from typing import Any, Callable
 from uuid import uuid4
 
-from bosshunter.browser import minimize_work_browser
+from bosshunter.browser import (
+	activate_work_browser,
+	get_show_browser,
+	minimize_work_browser,
+	set_show_browser,
+)
 from bosshunter.browser.ownership import browser_execution
 from contextlib import nullcontext
+from copy import deepcopy
 
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_startup_browser_visibility() -> None:
+	"""任务启动 0.5 秒后按开关现值显/隐工作浏览器（v59 图3）。
+
+	开关开就置前、关就压回后台；只给真的会碰浏览器的任务安排。
+	"""
+	if get_show_browser():
+		activate_work_browser()
+	else:
+		minimize_work_browser()
 
 
 MODE_LABELS = {
@@ -168,12 +186,16 @@ class WorkbenchTaskRunner:
                 "tasks": tasks,
             }
 
-    def pause(self, task_id: str) -> dict:
+    def pause(self, task_id: str, *, config_snapshot: dict | None = None) -> dict:
         """Pause a running task: the worker waits between sends until resumed.
 
         The task keeps its browser lock and its place in the queue; only
         ``running`` tasks can be paused. A paused task still counts as the
         active task, so no other task can start while it is paused.
+
+        v59 图2/图3：暂停时把执行相关的配置拍一份快照存进任务上下文；
+        继续时拿它和磁盘上的最新配置比对，才能可靠判断暂停期间设置
+        有没有被改过（只比对、不猜，避免误报）。
         """
         with self._lock:
             task = self._tasks.get(task_id)
@@ -181,6 +203,8 @@ class WorkbenchTaskRunner:
                 raise KeyError(task_id)
             if task.status in TERMINAL_STATUSES or task.status != "running":
                 return task.snapshot()
+            if config_snapshot is not None:
+                task.context["pause_config_snapshot"] = deepcopy(config_snapshot)
             task.pause_requested.set()
             task.status = "paused"
             if not task.logs or task.logs[-1] != "已暂停，等你点继续再投":
@@ -297,6 +321,22 @@ class WorkbenchTaskRunner:
             )
             return task.snapshot()
 
+    def task_context(self, task_id: str) -> dict:
+        """Return the live context dict of a task (v59 图2/图3：暂停快照存在这里）。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                raise KeyError(task_id)
+            return task.context
+
+    def task_snapshot(self, task_id: str) -> dict:
+        """Return the current snapshot of one task by id."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                raise KeyError(task_id)
+            return task.snapshot()
+
     def _is_current_run_locked(self, task_id: str, generation: int) -> bool:
         """核对完成回调的 run 世代；调用方须已持有 ``self._lock``。"""
         return self._generations.get(task_id) == generation
@@ -306,25 +346,53 @@ class WorkbenchTaskRunner:
         for thread in threads:
             thread.join(timeout=timeout)
 
+    def _browser_visibility_guard(self, task: WorkbenchTask, generation: int) -> None:
+        """v59 图3：守望线程——任务跑着（或暂停着）时每 5 秒按开关现
+        值把工作浏览器压回后台（关）或带到前台（开）。
+
+        站点自己 window.open 出的标签会把窗口抬到前台，单次最小化
+        拦不住，只能靠定期收拾；开关中途切换也靠它在 5 秒内生效。
+        验证码等待期间 minimize_work_browser 自己会跳过（不藏验证
+        页）。任何异常都吞掉——守望绝不能把任务拖死。
+        """
+        while True:
+            time.sleep(5)
+            with self._lock:
+                current = self._generations.get(task.id) == generation
+                status = task.status
+            if not current or status not in {"running", "paused"}:
+                return
+            try:
+                if get_show_browser():
+                    activate_work_browser()
+                else:
+                    minimize_work_browser()
+            except Exception:
+                continue
+
     def _run(self, task: WorkbenchTask, config: dict, generation: int) -> None:
-        # v58 图5：“显示浏览器”开关已删，找工作、投递全程强制后台静默
-        # 跑，不再有显隐切换。任务开始时把上轮可能留在前台的工作窗口
-        # 由一个定时器晚 0.5 秒压回后台——不能同步做、也不能立刻另起线
-        # 程做：首次调 runtime 接口要现 import httpx（约 0.3 秒纯 CPU）
-        # 再加健康检查（约 0.7 秒），会抢执行器线程的 GIL、拖慢任务启
-        # 动，调用方的 mock 都撤了执行器还没起（test_web_api_routes
-        # 的 greet 任务就是这样被拖死的，实测）。晚 0.5 秒不影响效果：
+        # v59 图3：恢复“显示浏览器”开关（默认关）。任务开始时按配置
+        # 里的开关值设好进程内全局——显隐决策每次都现读它，开关中途
+        # 切换不用重启任务。把上轮可能留在前台的工作窗口由一个定时器
+        # 晚 0.5 秒按开关值显/隐——不能同步做、也不能立刻另起线程做：
+        # 首次调 runtime 接口要现 import httpx（约 0.3 秒纯 CPU）再加
+        # 健康检查（约 0.7 秒），会抢执行器线程的 GIL、拖慢任务启动，
+        # 调用方的 mock 都撤了执行器还没起（test_web_api_routes 的
+        # greet 任务就是这样被拖死的，实测）。晚 0.5 秒不影响效果：
         # 新标签本来就由 cdp-proxy 在建时最小化，预压只是收拾上轮残留
         # 的窗口；0.5 秒后执行器早已起步，mock 早已生效。
         # 只给真的会碰浏览器的任务（full/collect/monitor/deliver，和下面
-        # browser_execution 同一套）安排预压：打招呼/打分任务根本不碰
-        # 浏览器，预压只是白白拖慢任务启动——test_web_api_routes 的
-        # greet 任务就是这样被拖死的（mock 在请求返回时就撤了，执行器
-        #  import 必须在那之前完成）。
+        # browser_execution 同一套）安排预压和守望：打招呼/打分任务根
+        # 本不碰浏览器，预压只是白白拖慢任务启动——test_web_api_routes
+        # 的 greet 任务就是这样被拖死的（mock 在请求返回时就撤了，执行
+        # 器 import 必须在那之前完成）。
         if task.mode in {"full", "collect", "monitor", "deliver"}:
-            timer = Timer(0.5, minimize_work_browser)
+            set_show_browser(bool((config.get("ui") or {}).get("show_delivery_browser", False)))
+            timer = Timer(0.5, _apply_startup_browser_visibility)
             timer.daemon = True
             timer.start()
+            guard = Thread(target=self._browser_visibility_guard, args=(task, generation), daemon=True)
+            guard.start()
         try:
             executor = self._executors.get(task.mode)
             if executor:
@@ -352,6 +420,10 @@ class WorkbenchTaskRunner:
                     task.error = str(exc)
                 task.updated_at = datetime.now().isoformat(timespec="seconds")
         finally:
+            # v59 图3：任务结束把开关全局复位回默认关，免得下个任务
+            # 沿用上个任务的开关值。
+            if task.mode in {"full", "collect", "monitor", "deliver"}:
+                set_show_browser(False)
             with self._lock:
                 timer = self._deadline_timers.pop(task.id, None)
                 if self._generations.get(task.id) == generation:
@@ -364,6 +436,11 @@ class WorkbenchTaskRunner:
             self.stop(task_id, "已到发送时间窗口截止时间，后台自动停止")
         except KeyError:
             return
+
+    def active_task(self) -> WorkbenchTask | None:
+        """Return the currently active task, if any (v59 图3：开关实时应用）。"""
+        with self._lock:
+            return self._active_task_locked()
 
     def _active_task_locked(self) -> WorkbenchTask | None:
         for task in self._tasks.values():

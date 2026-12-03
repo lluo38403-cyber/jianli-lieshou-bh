@@ -133,9 +133,15 @@ export function useConfig() {
         setError('配置一直没回来，点“重试”再试。')
       }
     }, 20000)
+    // v59 图3：同一页上有两个 useConfig 实例（首页主视图、找工作
+    // 视图）时，一个实例保存了配置，另一个也要跟着重拉——不然两个
+    // “显示浏览器”开关会各显示各的值。
+    const handleConfigSaved = () => { void fetchConfig() }
+    window.addEventListener('jianli-lieshou-config-saved', handleConfigSaved)
     return () => {
       mountedRef.current = false
       window.clearTimeout(watchdog)
+      window.removeEventListener('jianli-lieshou-config-saved', handleConfigSaved)
       clearRetryTimer()
     }
   }, [fetchConfig, clearRetryTimer])
@@ -213,5 +219,5 @@ export function useConfig() {
     void fetchConfig()
   }
 
-  return { config, schema, loading, saving, dirty, error, waitingForService, message, updateConfig, saveConfig, resetConfig }
+  return { config, schema, loading, saving, dirty, error, waitingForService, message, updateConfig, saveConfig, resetConfig, fetchConfig }
 }

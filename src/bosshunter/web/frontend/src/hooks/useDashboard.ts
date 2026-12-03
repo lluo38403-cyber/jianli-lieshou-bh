@@ -89,6 +89,11 @@ export interface WorkbenchTask {
   deadline_at?: string
   stop_reason?: string
   stop_requested: boolean
+  /** v59 图2/图3：继续接口带回的设置比对结果（见 resumeTask）。 */
+  settings_changed?: boolean
+  settings_applied?: boolean
+  requires_restart?: boolean
+  changed_fields?: string[]
   metrics?: Record<string, number | string>
   progress?: CollectionProgress & { conflict_ids?: string[]; scoring_current?: ScoringCurrentJob[] }
 }
@@ -586,8 +591,12 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     return task
   }
 
-  const resumeTask = async (taskId: string) => {
-    const res = await fetch(`/api/workbench/task/${taskId}/resume`, { method: 'POST' })
+  const resumeTask = async (taskId: string, opts?: { force?: boolean }) => {
+    const res = await fetch(`/api/workbench/task/${taskId}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: opts?.force ?? false }),
+    })
     if (!res.ok) {
       const data = await res.json().catch(() => ({}))
       throw new Error(data.error || '没继续')

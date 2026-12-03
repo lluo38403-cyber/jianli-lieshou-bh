@@ -1,0 +1,72 @@
+/** v59 supp3：停下来的原因只显示中文，内部英文码只写日志、不上界面。
+ *
+ * 后端任务快照里 stop_reason 存的仍是原因码（daily_limit、blocked…），
+ * 首页的 daily_limit 特判也认这个码；展示时统一经这里翻译成中文。
+ * “达到上限”这类预期停止用普通提示样式（tone expected），真正的
+ * 风控/失败才用红色（tone error）。
+ */
+
+export type StopReasonTone = 'expected' | 'error'
+
+export interface FormattedStopReason {
+  text: string
+  tone: StopReasonTone
+}
+
+const KNOWN_REASONS: Record<string, { text: string; tone: StopReasonTone }> = {
+  daily_limit: { text: '已达到设置的投递上限，明天继续', tone: 'expected' },
+  no_ready_jobs: { text: '没有能投的岗位了', tone: 'expected' },
+  stopped: { text: '已按你的要求停下', tone: 'expected' },
+  user_stopped: { text: '已按你的要求停下', tone: 'expected' },
+  no_new_jobs: { text: '没有找到新岗位', tone: 'expected' },
+  timing_gap: { text: '还没到采集时间', tone: 'expected' },
+  daily_platform_page_limit: { text: '已达到单日平台页面访问上限', tone: 'expected' },
+  captcha: { text: '触发平台安全验证，已安全暂停，请在浏览器里完成验证后继续', tone: 'error' },
+  rate_limit: { text: '触发平台频率限制，已安全暂停', tone: 'error' },
+  blocked: { text: '账号或请求被拦截，已安全暂停', tone: 'error' },
+  consecutive_errors: { text: '连续错误过多，已安全暂停', tone: 'error' },
+  consecutive_page_failures: { text: '连续页面失败，已安全暂停', tone: 'error' },
+  persistent_risk_lock: { text: '平台安全锁冷却中，已停止本次平台访问', tone: 'error' },
+  verification_timeout: { text: '等待手动验证超时，已暂停', tone: 'error' },
+  login_required: { text: '需要先登录招聘平台账号', tone: 'error' },
+  no_valid_city: { text: '城市没识别出来，请检查城市设置', tone: 'error' },
+  search_page_not_advanced: { text: '搜索页没有翻页成功', tone: 'error' },
+}
+
+/** 预期停止的中文文案（已是中文的停因照原文显示，样式按这份归类）。 */
+const EXPECTED_CHINESE_MARKERS = [
+  '已按你的要求停下',
+  '用户已',
+  '已达到',
+  '没有能投',
+  '明天继续',
+  '时间窗口已截止',
+  '没有找到新岗位',
+  '还没到采集时间',
+]
+
+const HAS_CJK = /[\u4e00-\u9fff]/
+
+export function formatStopReason(
+  reason: string | undefined | null,
+  dailyLimit?: number | null,
+): FormattedStopReason {
+  const raw = (reason ?? '').trim()
+  if (!raw) return { text: '', tone: 'expected' }
+  const known = KNOWN_REASONS[raw]
+  if (known) {
+    if (raw === 'daily_limit' && typeof dailyLimit === 'number' && dailyLimit > 0) {
+      return { text: `已达到设置的投递上限（${dailyLimit} 个/天），明天继续`, tone: 'expected' }
+    }
+    return { ...known }
+  }
+  if (HAS_CJK.test(raw)) {
+    // 已经是中文的停因照原文显示；只有预期停止才不用红色。
+    const tone: StopReasonTone = EXPECTED_CHINESE_MARKERS.some(marker => raw.includes(marker))
+      ? 'expected'
+      : 'error'
+    return { text: raw, tone }
+  }
+  // 不认识的英文码/英文异常不上界面：只给一句中文，原始码留给日志和“查看原始错误”。
+  return { text: '任务已停止，请查看任务日志。', tone: 'error' }
+}

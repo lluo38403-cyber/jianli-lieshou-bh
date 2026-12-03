@@ -96,4 +96,49 @@ describe('RolePicker', () => {
     fireEvent.click(screen.getByLabelText('去掉关键词人力'))
     expect(onKeywordsChange).toHaveBeenCalledWith(['运营'])
   })
+
+  it('renders a duplicated direction only once (v59 图1)', () => {
+    renderPicker({
+      value: [
+        { label: '国内电商运营', keywords: ['淘宝运营'] },
+        { label: '国内电商运营', keywords: ['天猫运营'] },
+        { label: '仓库管理员', keywords: ['仓库文员'] },
+      ],
+    })
+    expect(screen.getAllByText('国内电商运营')).toHaveLength(1)
+    expect(screen.getAllByText('仓库管理员')).toHaveLength(1)
+  })
+
+  it('does not render a keyword that duplicates a direction label (v59 图1)', () => {
+    renderPicker({
+      value: [{ label: '国内电商运营', keywords: ['淘宝运营'] }],
+      keywords: ['国内电商运营', '仓库文员', '仓库文员'],
+    })
+    expect(screen.getAllByText('国内电商运营')).toHaveLength(1)
+    expect(screen.getAllByText('仓库文员')).toHaveLength(1)
+  })
+
+  it('counts only the deduplicated chips (v59 图1)', () => {
+    renderPicker({
+      value: [
+        { label: '国内电商运营', keywords: ['淘宝运营'] },
+        { label: '国内电商运营', keywords: ['天猫运营'] },
+        { label: '跨境电商运营', keywords: ['亚马逊运营'] },
+        { label: '仓库管理员', keywords: ['仓库文员'] },
+        { label: '物流专员', keywords: ['物流跟单'] },
+      ],
+      keywords: ['国内电商运营', '跨境电商运营', '仓库管理员', '物流专员', '仓库文员'],
+    })
+    expect(screen.getByText('已选 4 个方向（全局）、1 个关键词（仅本平台）：搜岗和打分只认这些方向里的岗位。')).toBeTruthy()
+  })
+
+  it('does not add a direction that is already picked (v59 图1)', () => {
+    const { onChange } = renderPicker({
+      value: [{ label: '国内电商运营', keywords: ['淘宝运营'] }],
+    })
+    const input = screen.getByLabelText('想找的岗位输入')
+    fireEvent.change(input, { target: { value: '国内电商运营' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).not.toHaveBeenCalled()
+  })
 })

@@ -575,27 +575,29 @@ class PauseRefreshTests(unittest.TestCase):
 class AdoptChatTargetTests(unittest.TestCase):
     """v54 图7：站内自己开的聊天标签认领后要最小化，不让浏览器闪前台。"""
 
-    def test_switching_to_site_opened_chat_tab_minimizes_its_window(self):
+    def test_switching_to_site_opened_chat_tab_applies_visibility(self):
+        # v59 图3：认领后按开关现值显/隐（默认关就最小化），决策在
+        # browser.apply_browser_visibility 里，这里只断言调了它。
         with patch("bosshunter.executor.sender.close_tab") as close_tab, patch(
-            "bosshunter.executor.sender.minimize_tab"
-        ) as minimize_tab:
+            "bosshunter.executor.sender.apply_browser_visibility"
+        ) as apply_visibility:
             result = sender._adopt_chat_target("job-tab", {"target_id": "chat-tab"})
         self.assertEqual(result, "chat-tab")
         close_tab.assert_called_once_with("job-tab")
-        minimize_tab.assert_called_once_with("chat-tab")
+        apply_visibility.assert_called_once_with("chat-tab")
 
-    def test_staying_on_same_tab_does_not_minimize(self):
+    def test_staying_on_same_tab_does_not_touch_visibility(self):
         with patch("bosshunter.executor.sender.close_tab") as close_tab, patch(
-            "bosshunter.executor.sender.minimize_tab"
-        ) as minimize_tab:
+            "bosshunter.executor.sender.apply_browser_visibility"
+        ) as apply_visibility:
             result = sender._adopt_chat_target("job-tab", {"target_id": "job-tab"})
         self.assertEqual(result, "job-tab")
         close_tab.assert_not_called()
-        minimize_tab.assert_not_called()
+        apply_visibility.assert_not_called()
 
-    def test_minimize_failure_does_not_break_adoption(self):
+    def test_visibility_failure_does_not_break_adoption(self):
         with patch("bosshunter.executor.sender.close_tab"), patch(
-            "bosshunter.executor.sender.minimize_tab", side_effect=RuntimeError("boom")
+            "bosshunter.executor.sender.apply_browser_visibility", side_effect=RuntimeError("boom")
         ):
             result = sender._adopt_chat_target("job-tab", {"target_id": "chat-tab"})
         self.assertEqual(result, "chat-tab")

@@ -2068,6 +2068,138 @@ class WebApiRouteTests(unittest.TestCase):
             release.set()
             runner.wait(timeout=5)
 
+    def test_v59_resume_blocks_when_collect_keywords_changed_while_paused(self):
+        # v59 图2/图3：采集阶段暂停时改了关键词，继续不恢复、弹提示；
+        # force=true 才按旧设置继续。
+        started = Event()
+        release = Event()
+
+        def hung_executor(task, config):
+            started.set()
+            release.wait(timeout=30)
+
+        runner = WorkbenchTaskRunner({"collect": hung_executor})
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            (base_dir / "config.yaml").write_text(yaml.safe_dump({
+                "search": {"keywords": ["运营"]},
+            }), encoding="utf-8")
+            server.set_base_dir(base_dir)
+            task = runner.start("collect", server.load_config(server.CONFIG_PATH))
+            task_id = task["id"]
+            self.assertTrue(started.wait(timeout=5))
+            try:
+                with patch.object(server, "task_runner", runner):
+                    status, _, body = self._request(f"/api/workbench/task/{task_id}/pause", "POST")
+                    self.assertTrue(status.startswith("200"), body)
+                    self.assertEqual(json.loads(body)["status"], "paused")
+                    # 暂停期间改关键词。
+                    (base_dir / "config.yaml").write_text(yaml.safe_dump({
+                        "search": {"keywords": ["客服"]},
+                    }), encoding="utf-8")
+                    status, _, body = self._request(f"/api/workbench/task/{task_id}/resume", "POST")
+                    payload = json.loads(body)
+                    self.assertTrue(status.startswith("200"), body)
+                    self.assertEqual(payload["status"], "paused")
+                    self.assertTrue(payload["requires_restart"])
+                    self.assertTrue(payload["settings_changed"])
+                    self.assertIn("想找的岗位关键词", payload["changed_fields"])
+                    # force=true：用户选了仍按旧设置继续。
+                    status, _, body = self._request(
+                        f"/api/workbench/task/{task_id}/resume", "POST", {"force": True}
+                    )
+                    payload = json.loads(body)
+                    self.assertTrue(status.startswith("200"), body)
+                    self.assertEqual(payload["status"], "running")
+                    self.assertFalse(payload["requires_restart"])
+            finally:
+                runner.stop(task_id)
+                release.set()
+                runner.wait(timeout=5)
+
+    def test_v59_resume_applies_greeting_change_hot_in_deliver(self):
+        # v59 图2/图3：投递阶段暂停时只改了打招呼开关，继续直接恢复、
+        # 不弹提示，发送循环恢复时按新设置走。
+        started = Event()
+        release = Event()
+
+        def hung_executor(task, config):
+            started.set()
+            release.wait(timeout=30)
+
+        runner = WorkbenchTaskRunner({"deliver": hung_executor})
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            (base_dir / "config.yaml").write_text(yaml.safe_dump({
+                "profile": {"ai_greeting_enabled": False},
+            }), encoding="utf-8")
+            server.set_base_dir(base_dir)
+            task = runner.start("deliver", server.load_config(server.CONFIG_PATH))
+            task_id = task["id"]
+            self.assertTrue(started.wait(timeout=5))
+            try:
+                with patch.object(server, "task_runner", runner):
+                    status, _, body = self._request(f"/api/workbench/task/{task_id}/pause", "POST")
+                    self.assertTrue(status.startswith("200"), body)
+                    (base_dir / "config.yaml").write_text(yaml.safe_dump({
+                        "profile": {"ai_greeting_enabled": True},
+                    }), encoding="utf-8")
+                    status, _, body = self._request(f"/api/workbench/task/{task_id}/resume", "POST")
+                    payload = json.loads(body)
+                    self.assertTrue(status.startswith("200"), body)
+                    self.assertEqual(payload["status"], "running")
+                    self.assertTrue(payload["settings_changed"])
+                    self.assertTrue(payload["settings_applied"])
+                    self.assertFalse(payload["requires_restart"])
+                    self.assertIn("智能定制打招呼", payload["changed_fields"])
+            finally:
+                runner.stop(task_id)
+                release.set()
+                runner.wait(timeout=5)
+
+    def test_v59_config_post_applies_show_browser_live(self):
+        # v59 图3：任务跑着时保存配置改了“显示浏览器”开关，立刻按新
+        # 值显/隐工作浏览器，不用等任务重开；没任务在跑不碰浏览器。
+        started = Event()
+        release = Event()
+
+        def hung_executor(task, config):
+            started.set()
+            release.wait(timeout=30)
+
+        runner = WorkbenchTaskRunner({"collect": hung_executor})
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            (base_dir / "config.yaml").write_text(yaml.safe_dump({
+                "ui": {"show_delivery_browser": False},
+            }), encoding="utf-8")
+            server.set_base_dir(base_dir)
+            task = runner.start("collect", server.load_config(server.CONFIG_PATH))
+            task_id = task["id"]
+            self.assertTrue(started.wait(timeout=5))
+            try:
+                with patch.object(server, "task_runner", runner), \
+                        patch("bosshunter.browser.set_show_browser") as set_show, \
+                        patch("bosshunter.browser.activate_work_browser") as activate, \
+                        patch("bosshunter.browser.minimize_work_browser") as minimize:
+                    status, _, body = self._request(
+                        "/api/config", "POST", {"ui": {"show_delivery_browser": True}}
+                    )
+                    self.assertTrue(status.startswith("200"), body)
+                    set_show.assert_called_once_with(True)
+                    activate.assert_called_once_with()
+                    minimize.assert_not_called()
+                    status, _, body = self._request(
+                        "/api/config", "POST", {"ui": {"show_delivery_browser": False}}
+                    )
+                    self.assertTrue(status.startswith("200"), body)
+                    set_show.assert_called_with(False)
+                    minimize.assert_called_once_with()
+            finally:
+                runner.stop(task_id)
+                release.set()
+                runner.wait(timeout=5)
+
     def test_task_stop_wakes_monitor_interval_wait(self):
         # Arrange
         waiting = Event()

@@ -30,7 +30,7 @@ from bosshunter.antibot import (
 )
 from bosshunter.browser import (
     new_tab,
-    minimize_tab,
+    apply_browser_visibility,
     close_tab,
     evaluate,
     click_at,
@@ -46,7 +46,7 @@ from bosshunter.db import (
     count_sent_today, count_sent_today_by_platform,
     record_platform_login_state,
 )
-from bosshunter.ai.greeter import effective_greeting
+from bosshunter.ai.greeter import effective_greeting, generate_greetings
 from bosshunter.collection.capabilities import platform_supports
 from bosshunter.executor.platform_delivery import deliver_job
 from bosshunter.cancellation import get_pause_event, wait_while_paused
@@ -435,16 +435,16 @@ def _handle_greet_popup(
 
 
 def _minimize_tab_quietly(target_id: str) -> None:
-    """Minimize the window holding this tab (v58 图5).
+    """按开关现值显/隐这个标签所在的窗口（v59 图3）。
 
-    “显示浏览器”开关已删：找工作、投递全程强制后台静默跑，任何新开
-    的标签页（岗位页、聊天页、核验用的聊天列表页、站点自己新开的聊
-    天标签）一律就地最小化，绝不带到前台、绝不闪屏。成败都不影响投
-    递本身，失败静默跳过。验证码 hold 仍按 antibot 的规则置前（那是
-    唯一必须人眼看见的场景）。
+    开关默认关：任何新开的标签页（岗位页、聊天页、核验用的聊天列
+    表页、站点自己新开的聊天标签）一律就地最小化，绝不带到前台、
+    绝不闪屏；开关开了就置前，用户看着过程。每次调用都现读开关，
+    中途切换立刻生效。验证码等待期间不碰窗口（用户必须看到验证
+    页）。成败都不影响投递本身，失败静默跳过。
     """
     try:
-        minimize_tab(target_id)
+        apply_browser_visibility(target_id)
     except Exception:
         pass
 
@@ -1436,6 +1436,105 @@ def refresh_throttle_settings(config: dict, throttle_config: dict | None = None)
     return fresh
 
 
+# v59 图2/图3：暂停期间改了打招呼设置，恢复时按新设置走。
+_GREETING_REFRESH_FIELDS = {
+    "profile": ("ai_greeting_enabled", "fixed_greeting", "greeting_preference"),
+    "ai": ("greeting_style_suggestions", "greeting_max_tokens", "greeting_max_attempts", "greeting_review_threshold"),
+}
+
+
+def refresh_greeting_settings(config: dict) -> dict:
+    """暂停后恢复时，从已保存的配置里重读打招呼设置（与 refresh_throttle_settings 同一套路）。
+
+    任务启动时 config 是快照，设置页保存只写文件、不改它——所以这里
+    直接读盘（走 config 里带的 _workbench_config_path，没带就读默认
+    config.yaml）。读不到、文件不在、读坏了都返回空字典，调用方当没
+    改过、继续用旧参数，绝不因为重读失败打断投递。返回改了的字段名
+    （"profile.ai_greeting_enabled" 这种），没改返回空字典。
+    """
+    try:
+        path = config.get("_workbench_config_path")
+        config_path = Path(path) if path else Path("config.yaml")
+        if not config_path.is_file():
+            return {}
+        latest = load_config(config_path)
+    except Exception:
+        return {}
+    changed: dict[str, tuple] = {}
+    for section, fields in _GREETING_REFRESH_FIELDS.items():
+        fresh_section = latest.get(section)
+        if not isinstance(fresh_section, dict):
+            continue
+        target = config.get(section)
+        if not isinstance(target, dict):
+            target = {}
+            config[section] = target
+        for field in fields:
+            if field in fresh_section and target.get(field) != fresh_section[field]:
+                changed[f"{section}.{field}"] = (target.get(field), fresh_section[field])
+                target[field] = fresh_section[field]
+    return changed
+
+
+def _greeting_change_needs_regeneration(config: dict, changed: dict) -> bool:
+    """暂停时改的打招呼设置，要不要给剩余岗位重生成招呼语。
+
+    只在“剩下要发的岗位还没有能按新设置发的文案”时才重生成：
+    - 智能定制从关 → 开：剩余岗位库里存的是固定文案，没有 AI 定制
+      文案，不重生成就还是发固定文案（图3 的用户就是这么撞上的）。
+    - 开着、且偏好或生成参数改了：重生成才有新文案。
+    其余情况（关 → 开以外、固定文案改了）不用重生成：发送时
+    effective_greeting 直接读配置里的最新固定文案。
+    """
+    if not changed:
+        return False
+    ai_enabled = bool((config.get("profile") or {}).get("ai_greeting_enabled", False))
+    if not ai_enabled:
+        return False
+    if "profile.ai_greeting_enabled" in changed:
+        return True
+    return bool(set(changed) & {
+        "profile.greeting_preference",
+        "ai.greeting_style_suggestions", "ai.greeting_max_tokens",
+        "ai.greeting_max_attempts", "ai.greeting_review_threshold",
+    })
+
+
+def _regenerate_remaining_greetings(config: dict, db, remaining_jobs: list[dict], db_path=None, workbench_log=None) -> int:
+    """给还没发的岗位按最新打招呼设置重生成招呼语（v59 图2/图3）。
+
+    只对本轮还没发的岗位重生成；人工确认过（评审核对/手动编辑）的
+    招呼语 generate_greetings 里本来就会跳过，这里再把待审核的
+    （greeting_selection='pending'）也排除——待审核的文案正在等用户
+    选稿，不能悄悄覆盖。重生成失败（AI 调不通）时 generate_greetings
+    本身会回落固定文案，不阻塞队列。
+    """
+    remaining_ids = [str(job.get("id")) for job in remaining_jobs if str(job.get("id") or "")]
+    if not remaining_ids:
+        return 0
+    try:
+        placeholders = ",".join("?" for _ in remaining_ids)
+        rows = db.execute(
+            f"SELECT id, greeting_selection FROM jobs WHERE deleted_at IS NULL AND id IN ({placeholders})",
+            remaining_ids,
+        ).fetchall()
+        pending = {str(row["id"]) for row in rows if str(row["greeting_selection"] or "") == "pending"}
+    except Exception:
+        pending = set()
+    remaining_ids = [job_id for job_id in remaining_ids if job_id not in pending]
+    if not remaining_ids:
+        return 0
+    regen_config = dict(config)
+    regen_config["_workbench_regenerate"] = True
+    try:
+        count = generate_greetings(regen_config, job_ids=remaining_ids, db_path=db_path)
+    except Exception:
+        return 0
+    if callable(workbench_log):
+        workbench_log(f"设置已更新：已按新设置重新生成剩余 {len(remaining_ids)} 个岗位的招呼语")
+    return count
+
+
 def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     """Send generated greetings. Returns count of successfully sent.
 
@@ -1646,6 +1745,19 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 )
                 round_size, round_rest_min, round_rest_max = _parse_round_settings(throttle_config)
                 stagger_low, stagger_high = _stagger_range(throttle_config)
+            # v59 图2/图3：暂停时改了打招呼设置，恢复后按新设置走——
+            # 开关/文案直接读最新配置（发送时 effective_greeting 现取）；
+            # 智能定制刚打开、或偏好/生成参数改了的，再给剩余岗位重
+            # 生成招呼语，不然剩下的还是发旧文案。
+            if was_paused:
+                greeting_changes = refresh_greeting_settings(config)
+                if greeting_changes:
+                    if _greeting_change_needs_regeneration(config, greeting_changes):
+                        _regenerate_remaining_greetings(
+                            config, db, ordered_jobs[index:], db_path=db_path, workbench_log=workbench_log
+                        )
+                    elif callable(workbench_log):
+                        workbench_log("设置已更新：继续后按新设置发送剩余岗位。")
 
             if index in group_starts and index > 0:
                 stagger_s = sample_stagger_delay(stagger_low, stagger_high)

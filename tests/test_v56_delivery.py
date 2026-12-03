@@ -74,29 +74,30 @@ class ContinueChatPromptTests(unittest.TestCase):
 
 
 class BrowserVisibilityTests(unittest.TestCase):
-    # v58 图5：“显示浏览器”开关已删，投递全程强制后台静默跑：认领到
-    # 的聊天标签、岗位页、核验用的聊天列表页一律就地最小化，没有任何
-    # 开关能把它带到前台。
+    # v59 图3：开关恢复了（默认关）。认领到的聊天标签、岗位页、核验
+    # 用的聊天列表页按开关现值显/隐——默认关就是最小化，和 v58 一个
+    # 效果；开关开了就置前。显隐决策在 browser.apply_browser_visibility
+    # 里（单测见 tests/test_v59_pause_resume.py），这里只断言投递调了它。
 
-    def test_adopt_always_minimizes(self):
+    def test_adopt_applies_visibility(self):
         with patch("bosshunter.executor.sender.close_tab") as close_tab, \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab:
+             patch("bosshunter.executor.sender.apply_browser_visibility") as apply_visibility:
             target = _adopt_chat_target(
                 "job-target", {"target_id": "chat-target"}
             )
         self.assertEqual(target, "chat-target")
         close_tab.assert_called_once_with("job-target")
-        minimize_tab.assert_called_once_with("chat-target")
+        apply_visibility.assert_called_once_with("chat-target")
 
     def test_adopt_same_tab_touches_no_window(self):
         with patch("bosshunter.executor.sender.close_tab") as close_tab, \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab:
+             patch("bosshunter.executor.sender.apply_browser_visibility") as apply_visibility:
             target = _adopt_chat_target(
                 "job-target", {"target_id": "job-target"}
             )
         self.assertEqual(target, "job-target")
         close_tab.assert_not_called()
-        minimize_tab.assert_not_called()
+        apply_visibility.assert_not_called()
 
     def _run_send_once(self):
         job = _job("visibility-job")
@@ -118,19 +119,19 @@ class BrowserVisibilityTests(unittest.TestCase):
              patch("bosshunter.executor.sender._fill_chat_input", return_value={"success": True, "disabled": False}), \
              patch("bosshunter.executor.sender.click_at", return_value=True), \
              patch("bosshunter.executor.sender.close_tab"), \
-             patch("bosshunter.executor.sender.minimize_tab") as minimize_tab, \
+             patch("bosshunter.executor.sender.apply_browser_visibility") as apply_visibility, \
              patch("bosshunter.executor.sender.time.sleep"):
             result, target_id = _send_greeting_once(
                 job, "您好，我对这个岗位很感兴趣。", throttle
             )
         self.assertTrue(result["verified"])
         self.assertIsNone(target_id)
-        return minimize_tab
+        return apply_visibility
 
-    def test_send_always_minimizes_window(self):
-        minimize_tab = self._run_send_once()
-        minimized = [call.args[0] for call in minimize_tab.call_args_list]
-        self.assertEqual(minimized, ["job-target", "chat-target"])
+    def test_send_applies_visibility_to_both_tabs(self):
+        apply_visibility = self._run_send_once()
+        handled = [call.args[0] for call in apply_visibility.call_args_list]
+        self.assertEqual(handled, ["job-target", "chat-target"])
 
     def test_wait_for_chat_page_minimizes_new_chat_tab(self):
         with patch(
@@ -144,8 +145,8 @@ class BrowserVisibilityTests(unittest.TestCase):
         ), patch(
             "bosshunter.executor.sender._chat_target_matches_job", return_value=True
         ), patch(
-            "bosshunter.executor.sender.minimize_tab"
-        ) as minimize_tab, patch(
+            "bosshunter.executor.sender.apply_browser_visibility"
+        ) as apply_visibility, patch(
             "bosshunter.executor.sender._sleep_or_stop", return_value=False
         ), patch(
             "bosshunter.executor.sender._stop_requested", return_value=False
@@ -156,7 +157,7 @@ class BrowserVisibilityTests(unittest.TestCase):
             )
         self.assertTrue(result["success"])
         self.assertTrue(result["opened_new_tab"])
-        minimize_tab.assert_called_once_with("chat-target")
+        apply_visibility.assert_called_once_with("chat-target")
 
 
 class PausedReasonTests(unittest.TestCase):
@@ -295,12 +296,12 @@ class SameCompanySkipTests(unittest.TestCase):
 
 
 class ShowBrowserConfigTests(unittest.TestCase):
-    # v58 图5：开关已删，默认配置里不再有 show_delivery_browser；
-    # 旧配置文件里残留这个键也不再起作用（没有任何代码再读它）。
-    def test_default_has_no_show_browser_key(self):
+    # v59 图3：开关恢复了，默认配置里有 show_delivery_browser，默认关。
+    def test_default_show_browser_is_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = load_config(Path(tmp) / "config.yaml")
-        self.assertNotIn("show_delivery_browser", config.get("ui") or {})
+        self.assertIn("show_delivery_browser", config.get("ui") or {})
+        self.assertIs((config.get("ui") or {}).get("show_delivery_browser"), False)
 
 
 if __name__ == "__main__":

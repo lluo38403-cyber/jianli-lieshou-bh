@@ -548,9 +548,18 @@ def handle_page_risk(
             _activate_tab(target_id)
         except Exception:
             pass
-        resolved = wait_for_manual_verification(
-            db, hold_id, stop_event, timeout_s=timeout_s
-        )
+        # v59 图3：等用户手动过验证期间，显隐逻辑暂停——守望线程不
+        # 最小化、开关切换也不碰窗口，用户必须亲眼看到验证页；验证
+        # 完（或超时/停下）自动解除。
+        from bosshunter.browser import set_verification_hold as _set_verification_hold
+
+        _set_verification_hold(True)
+        try:
+            resolved = wait_for_manual_verification(
+                db, hold_id, stop_event, timeout_s=timeout_s
+            )
+        finally:
+            _set_verification_hold(False)
         if not resolved:
             if stop_event is not None and stop_event.is_set():
                 return "stopped"

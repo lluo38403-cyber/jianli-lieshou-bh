@@ -25,6 +25,38 @@ CDP_DIRECT_URL = "http://localhost:9222"
 CDP_DEFAULT_URL = "http://127.0.0.1:9222"
 NAV_TIMEOUT_MS = 15000
 
+# v59 图3：恢复“显示浏览器”开关（默认关）。唯一事实来源是这个进程
+# 内全局——开关是“活”的：每次决定显隐都现读它，不拍快照；服务器收
+# 到设置保存、值变了且任务在跑时，立刻按新值显/隐（见
+# server.api_config_post）。登录与任务浏览器共用同一份用户数据目录，
+# 隐藏时复用已登录状态，不用重新登录。
+_SHOW_BROWSER_OVERRIDE = False
+# 验证码等待期间：用户必须亲眼看到验证页才能手动过，显隐逻辑暂停
+# （守望线程不最小化、开关切换也不碰窗口），验证完自动解除。
+_VERIFICATION_HOLD = False
+
+
+def set_show_browser(value: bool) -> None:
+    """Set the live show-browser override (v59 图3）。"""
+    global _SHOW_BROWSER_OVERRIDE
+    _SHOW_BROWSER_OVERRIDE = bool(value)
+
+
+def get_show_browser() -> bool:
+    """Current show-browser override (v59 图3）。"""
+    return _SHOW_BROWSER_OVERRIDE
+
+
+def set_verification_hold(value: bool) -> None:
+    """Mark/unmark a manual-verification wait (v59 图3）。"""
+    global _VERIFICATION_HOLD
+    _VERIFICATION_HOLD = bool(value)
+
+
+def verification_hold_active() -> bool:
+    """True while a manual-verification wait is in progress (v59 图3）。"""
+    return _VERIFICATION_HOLD
+
 
 def configure(config: dict[str, Any] | None = None) -> None:
     """Set process-wide browser configuration used by runtime helpers."""
@@ -90,15 +122,18 @@ def find_liepin_tab() -> dict | None:
     return None
 
 
-def new_tab(url: str, background: bool = True) -> str | None:
+def new_tab(url: str, background: bool = True, *, honor_show_browser: bool = True) -> str | None:
     """Open a tab and return its target ID.
 
     v54：默认后台打开——投递/采集/监测的标签都不该抢前台；只有用户
     主动点的“去登录”才显式传 background=False。以前默认 False，
     任何一个漏传的调用点都会前台建标签、闪用户一下。
-    v58 图5：“显示浏览器”开关已删——后台调用永远后台，没有任何
-    开关能把它翻成前台；找工作、投递全程强制后台静默跑。
+    v59 图3：开关开了，自动化新标签也按前台开——用户开开关就是
+    要看着过程，后台建标签他看不见。PDF 渲染（简历导出）与开关无
+    关，调用方传 honor_show_browser=False 保持后台。
     """
+    if honor_show_browser and get_show_browser():
+        background = False
     if not _ready(target_url=url):
         return None
     return _client().new_tab(url, background=background)
@@ -110,8 +145,10 @@ def minimize_work_browser() -> None:
     任务开始、开关关闭时调用：工作窗口可能上轮还留在前台，先压回
     后台再开工。只读已启动的 runtime，浏览器没起来就不拉起——免得
     为了最小化反而把浏览器拉出来闪一下。面板窗口（127.0.0.1:8686）
-    不是工作窗口，不碰。
+    不是工作窗口，不碰。验证码等待期间不碰——用户必须看到验证页。
     """
+    if verification_hold_active():
+        return
     try:
         targets = runtime_targets() or []
     except Exception:
@@ -127,6 +164,49 @@ def minimize_work_browser() -> None:
             _client().minimize(str(target_id))
         except Exception:
             continue
+
+
+def apply_browser_visibility(target_id: str) -> None:
+    """按开关现值决定这个标签的显隐（v59 图3）。
+
+    开关开就置前，关就最小化；每次调用都现读开关，不拍快照——
+    开关中途切换，下一处显隐决策立刻按新值走。验证码等待期间不
+    碰窗口（用户必须看到验证页），激活/最小化失败都静默忽略。
+    """
+    if verification_hold_active():
+        return
+    try:
+        if get_show_browser():
+            _client().activate(target_id)
+        else:
+            _client().minimize(target_id)
+    except Exception:
+        pass
+
+
+def activate_work_browser() -> None:
+    """开关打开时把工作浏览器窗口置前（v59 图3）。
+
+    只置前第一个工作窗口——够用户看着过程；逐个窗口都置前只会
+    闪屏。只读已启动的 runtime，浏览器没起来就不拉起。面板窗口
+    （127.0.0.1:8686）不是工作窗口，不碰。
+    """
+    try:
+        targets = runtime_targets() or []
+    except Exception:
+        return
+    for target in targets:
+        url = str(target.get("url") or "")
+        if "127.0.0.1:8686" in url:
+            continue
+        target_id = target.get("targetId") or target.get("id")
+        if not target_id:
+            continue
+        try:
+            _client().activate(str(target_id))
+        except Exception:
+            pass
+        return
 
 
 def minimize_tab(target_id: str) -> bool:

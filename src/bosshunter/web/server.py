@@ -505,6 +505,62 @@ def _write_config(config: dict) -> int:
 	return _reclassify_jobs_for_threshold(new_threshold)
 
 
+def _normalize_role_keywords(data: dict) -> dict:
+	"""v59 图1：方向标签和平台关键词同一串词只留方向那颗。
+
+	方向（search.role_picks，全局）和各平台关键词（search.keywords）
+	是两份列表，但老数据里关键词可能已经混进了方向标签（采集弹窗
+	合并提交后又被任务启动写回），渲染时就会各画一遍。保存配置时
+	顺手归一：方向按 label 去重；各平台关键词里和方向同名的删掉、
+	自己重复的删掉，只留顺序。方向本身不受影响——删的只是关键词
+	里重复的那一份，搜索和标题门照样按方向走。
+	"""
+	search = data.get("search") if isinstance(data.get("search"), dict) else None
+	if search is None:
+		return data
+	picks = search.get("role_picks")
+	labels: set[str] = set()
+	if isinstance(picks, list):
+		seen: set[str] = set()
+		deduped = []
+		for pick in picks:
+			if not isinstance(pick, dict):
+				continue
+			label = str(pick.get("label") or "").strip()
+			key = label.lower()
+			if not label or key in seen:
+				continue
+			seen.add(key)
+			deduped.append(pick)
+		search["role_picks"] = deduped
+		labels = seen
+	def _clean_keywords(values):
+		if not isinstance(values, list):
+			return values
+		seen: set[str] = set()
+		out = []
+		for value in values:
+			text = str(value).strip()
+			key = text.lower()
+			if not text or key in labels or key in seen:
+				continue
+			seen.add(key)
+			out.append(text)
+		return out
+	if isinstance(search.get("keywords"), list):
+		search["keywords"] = _clean_keywords(search["keywords"])
+	platforms = data.get("platforms")
+	if isinstance(platforms, dict):
+		for platform in ("boss", "zhilian", "51job", "liepin"):
+			entry = platforms.get(platform)
+			if not isinstance(entry, dict):
+				continue
+			platform_search = entry.get("search")
+			if isinstance(platform_search, dict) and isinstance(platform_search.get("keywords"), list):
+				platform_search["keywords"] = _clean_keywords(platform_search["keywords"])
+	return data
+
+
 def _sanitize_config_for_write(data):
 	"""Remove browser-only fields; user submissions cannot change AI settings.
 
@@ -546,6 +602,8 @@ def _sanitize_config_for_write(data):
 			profile_cfg[field] = existing_profile[field]
 		else:
 			profile_cfg.pop(field, None)
+	# v59 图1：保存时把方向和关键词里重复的那份清掉，老数据也自愈。
+	_normalize_role_keywords(cleaned)
 	return cleaned
 
 
@@ -1368,6 +1426,123 @@ def _wait_for_collection_delivery_cooldown(task: WorkbenchTask, config: dict) ->
 	return False
 
 
+# v59 图2/图3：暂停时拍快照、继续时比对的执行相关配置。只看这些——
+# 界面开关、城市列表之类的改动不影响正在跑的任务，算进去只会误报。
+# None 表示整个段都看（风控/各平台/采集/监测段按整段比）。
+_PAUSE_SNAPSHOT_SECTIONS: dict[str, tuple[str, ...] | None] = {
+	"profile": ("ai_greeting_enabled", "fixed_greeting", "greeting_preference"),
+	"ai": ("greeting_style_suggestions", "greeting_max_tokens", "greeting_max_attempts", "greeting_review_threshold"),
+	"throttle": None,
+	"search": ("keywords", "cities", "role_picks"),
+	"platforms": None,
+	"scoring": ("threshold",),
+	"collection": None,
+	"monitor": None,
+}
+_PAUSE_FIELD_LABELS: dict[str, str] = {
+	"profile.ai_greeting_enabled": "智能定制打招呼",
+	"profile.fixed_greeting": "固定打招呼文案",
+	"profile.greeting_preference": "打招呼偏好",
+	"ai.greeting_style_suggestions": "打招呼风格建议",
+	"ai.greeting_max_tokens": "打招呼生成长度",
+	"ai.greeting_max_attempts": "打招呼生成次数",
+	"ai.greeting_review_threshold": "打招呼质检分数",
+	"throttle": "风控与发送节奏",
+	"search.keywords": "想找的岗位关键词",
+	"search.cities": "想找的城市",
+	"search.role_picks": "想找的岗位方向",
+	"platforms": "各平台搜索设置",
+	"scoring.threshold": "打分分数线",
+	"collection": "采集设置",
+	"monitor": "监测设置",
+}
+# 打招呼与风控段：发送循环恢复时重读磁盘、重生成剩余招呼语，可热生效。
+_PAUSE_HOT_PATHS = {
+	"profile.ai_greeting_enabled", "profile.fixed_greeting", "profile.greeting_preference",
+	"ai.greeting_style_suggestions", "ai.greeting_max_tokens", "ai.greeting_max_attempts",
+	"ai.greeting_review_threshold", "throttle",
+}
+_PAUSE_SEARCH_PATHS = {"search", "platforms", "collection"}
+_PAUSE_SCORING_PATHS = {"scoring"}
+_PAUSE_MONITOR_PATHS = {"monitor"}
+_PAUSE_DEFAULT_PHASE = {
+	"full": "collecting", "collect": "collecting", "score": "scoring",
+	"rescore": "scoring", "greet": "greeting", "deliver": "delivering",
+	"monitor": "monitoring",
+}
+
+
+def _snapshot_execution_config(config: dict) -> dict:
+	"""Take a snapshot of the execution-relevant config (v59 图2/图3）。"""
+	snapshot: dict[str, Any] = {}
+	for section, fields in _PAUSE_SNAPSHOT_SECTIONS.items():
+		part = config.get(section)
+		if not isinstance(part, dict):
+			continue
+		if fields is None:
+			snapshot[section] = deepcopy(part)
+		else:
+			snapshot[section] = {
+				field: deepcopy(part[field]) for field in fields if field in part
+			}
+	return snapshot
+
+
+def _diff_execution_config(before: dict, after: dict) -> list[dict]:
+	"""Compare two snapshots; return changed [{path, label}] (v59 图2/图3）。"""
+	changes = []
+	for section, fields in _PAUSE_SNAPSHOT_SECTIONS.items():
+		before_part = before.get(section) if isinstance(before.get(section), dict) else {}
+		after_part = after.get(section) if isinstance(after.get(section), dict) else {}
+		if fields is None:
+			if before_part != after_part:
+				changes.append({"path": section, "label": _PAUSE_FIELD_LABELS.get(section, section)})
+			continue
+		for field in fields:
+			if before_part.get(field) != after_part.get(field):
+				path = f"{section}.{field}"
+				changes.append({"path": path, "label": _PAUSE_FIELD_LABELS.get(path, path)})
+	return changes
+
+
+def _pause_path_in(path: str, paths: set[str]) -> bool:
+	return path in paths or path.split(".")[0] in paths
+
+
+def _classify_pause_changes(mode: str, phase: str, changes: list[dict]) -> tuple[list[dict], list[dict]]:
+	"""Split changed fields into (hot-appliable, requires-restart) (v59 图2/图3）。
+
+	热生效 = 发送循环恢复时重读的那两段（打招呼、风控）；其余改动按当前
+	阶段分：影响本阶段剩余执行的（如采集阶段改关键词）必须停下重开；
+	不影响本阶段剩余执行的（如投递阶段改关键词）直接忽略、不误报。
+	"""
+	phase = phase or _PAUSE_DEFAULT_PHASE.get(mode, "delivering")
+	if mode == "deliver":
+		hot, blocking = _PAUSE_HOT_PATHS, set()
+	elif mode == "monitor":
+		hot, blocking = _PAUSE_HOT_PATHS, _PAUSE_MONITOR_PATHS
+	elif mode == "collect":
+		hot, blocking = set(), _PAUSE_SEARCH_PATHS | _PAUSE_SCORING_PATHS
+	elif mode in {"score", "rescore"}:
+		hot, blocking = set(), _PAUSE_SCORING_PATHS
+	elif mode == "greet":
+		hot, blocking = _PAUSE_HOT_PATHS, set()
+	elif mode == "full":
+		if phase == "collecting":
+			hot, blocking = _PAUSE_HOT_PATHS, _PAUSE_SEARCH_PATHS | _PAUSE_SCORING_PATHS
+		elif phase == "scoring":
+			hot, blocking = _PAUSE_HOT_PATHS, _PAUSE_SCORING_PATHS
+		elif phase == "monitoring":
+			hot, blocking = _PAUSE_HOT_PATHS, _PAUSE_MONITOR_PATHS
+		else:
+			hot, blocking = _PAUSE_HOT_PATHS, set()
+	else:
+		hot, blocking = _PAUSE_HOT_PATHS, set()
+	hot_changes = [c for c in changes if _pause_path_in(c["path"], hot)]
+	blocking_changes = [c for c in changes if _pause_path_in(c["path"], blocking)]
+	return hot_changes, blocking_changes
+
+
 def _refresh_greeting_settings(config: dict) -> dict:
 	"""Apply saved greeting preferences at the next batch, even in a long-running monitor."""
 	config = dict(config)
@@ -1439,6 +1614,8 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		"send_deferred": deferred_count,
 		"send_quota_deferred": quota_deferred_count,
 		"send_already_today": int(report.get("already_sent", 0) or 0),
+		# v59 supp3：停因展示要带当日上限数值（“已达到设置的投递上限（100 个/天）”）。
+		"send_daily_limit": int(report.get("daily_limit", 0) or 0),
 		"send_same_company_skipped": int(report.get("same_company_skipped", 0) or 0),
 		"send_daily_limit": int(report.get("daily_limit", 0) or 0),
 		"send_remaining_quota": int(report.get("remaining_quota", 0) or 0),
@@ -3436,11 +3613,47 @@ def api_workbench_task_start():
 			}
 			platform_configs = deepcopy(base_config.get("platforms")) if isinstance(base_config.get("platforms"), dict) else {}
 			selected_platforms = set(collection_options["platform_order"])
+			# v59 图1：写回配置的只是“各平台自己的字段”，方向派生出来的
+			# 词不能跟着写回去——采集弹窗把方向标签拼进当轮关键词提交
+			# （只影响本轮），normalize 又把方向的细分词并进当轮关键词，
+			# 原样写回会让配置里的关键词越攒越多、和方向同名的下次在设
+			# 置页各画一遍。只过滤“这次新带进来的方向派生词”，用户自己
+			# 原来就存着的关键词一个不动；当轮搜索仍按合并后的词跑。
+			from bosshunter.ai.prefilter import role_pick_keywords
+			_role_labels = {
+				str(pick.get("label") or "").strip().lower()
+				for pick in ((base_config.get("search") or {}).get("role_picks") or [])
+				if isinstance(pick, dict)
+			}
+			_role_derived = _role_labels | {
+				str(keyword).strip().lower() for keyword in role_pick_keywords(base_config)
+			}
+			_legacy_search = base_config.get("search") if isinstance(base_config.get("search"), dict) else {}
 			for platform, value in collection_options["platforms"].items():
+				_stored_search = (
+					platform_configs.get(platform, {}).get("search")
+					if isinstance(platform_configs.get(platform), dict) else {}
+				)
+				_stored_keywords = (
+					_stored_search.get("keywords")
+					if isinstance(_stored_search, dict) and _stored_search.get("keywords")
+					else (_legacy_search.get("keywords") if platform == "boss" else [])
+				)
+				_stored_set = {
+					str(keyword).strip().lower()
+					for keyword in (_stored_keywords or [])
+					if str(keyword).strip()
+				}
+				_persisted = dict(value)
+				_persisted["keywords"] = [
+					keyword for keyword in (value.get("keywords") or [])
+					if str(keyword).strip().lower() in _stored_set
+						or str(keyword).strip().lower() not in _role_derived
+				]
 				platform_configs[platform] = {
 					**(platform_configs.get(platform) if isinstance(platform_configs.get(platform), dict) else {}),
 					"enabled": platform in selected_platforms,
-					"search": value,
+					"search": _persisted,
 				}
 			for platform in ("boss", "zhilian", "51job", "liepin"):
 				if platform not in selected_platforms and isinstance(platform_configs.get(platform), dict):
@@ -3502,7 +3715,11 @@ def api_workbench_task_stop(task_id):
 @app.route("/api/workbench/task/<task_id>/pause", method="POST")
 def api_workbench_task_pause(task_id):
 	try:
-		return _json_response(task_runner.pause(task_id))
+		try:
+			pause_snapshot = _snapshot_execution_config(load_config(CONFIG_PATH))
+		except Exception:
+			pause_snapshot = None
+		return _json_response(task_runner.pause(task_id, config_snapshot=pause_snapshot))
 	except KeyError:
 		return _json_response({"error": "任务不存在"}, 404)
 	except Exception as e:
@@ -3511,8 +3728,60 @@ def api_workbench_task_pause(task_id):
 
 @app.route("/api/workbench/task/<task_id>/resume", method="POST")
 def api_workbench_task_resume(task_id):
+	"""v59 图2/图3：继续前先拿暂停时的快照和磁盘最新配置比对。
+
+	没改过 → 直接继续；改的都能热生效（打招呼、风控）→ 继续，发送
+	循环恢复时按新设置走；改了本阶段热生效不了的（如采集阶段改关键
+	词）→ 不恢复，任务保持暂停，前端弹提示，让用户选停下重开或仍
+	按旧设置继续（force=true）。没快照（老版本暂停的任务）时不猜，
+	直接继续。
+	"""
 	try:
-		return _json_response(task_runner.resume(task_id))
+		body = request.json if isinstance(request.json, dict) else {}
+		force = bool(body.get("force"))
+		snapshot = task_runner.task_snapshot(task_id)
+		settings_changed = False
+		settings_applied = False
+		requires_restart = False
+		changed_fields: list[str] = []
+		if snapshot.get("status") == "paused":
+			try:
+				paused_snapshot = task_runner.task_context(task_id).get("pause_config_snapshot")
+			except KeyError:
+				paused_snapshot = None
+			if isinstance(paused_snapshot, dict):
+				try:
+					current = _snapshot_execution_config(load_config(CONFIG_PATH))
+				except Exception:
+					current = None
+				if current is not None:
+					changes = _diff_execution_config(paused_snapshot, current)
+					hot, blocking = _classify_pause_changes(
+						snapshot.get("mode", ""),
+						(snapshot.get("progress") or {}).get("phase", ""),
+						changes,
+					)
+					# 只有影响本阶段剩余执行的改动才算“改过”：投递阶段改
+					# 关键词之类不影响本批的，直接忽略、不误报。
+					if hot or blocking:
+						settings_changed = True
+						changed_fields = [c["label"] for c in hot + blocking]
+						if blocking and not force:
+							requires_restart = True
+						elif hot:
+							settings_applied = True
+		flags = {
+			"settings_changed": settings_changed,
+			"settings_applied": settings_applied,
+			"requires_restart": requires_restart,
+			"changed_fields": changed_fields,
+		}
+		if requires_restart:
+			snapshot.update(flags)
+			return _json_response(snapshot)
+		resumed = task_runner.resume(task_id)
+		resumed.update(flags)
+		return _json_response(resumed)
 	except KeyError:
 		return _json_response({"error": "任务不存在"}, 404)
 	except Exception as e:
@@ -4351,8 +4620,34 @@ def api_config_post():
 		if error := greeting_config_error(data):
 			return _json_response({"error": error}, 400)
 
+		# v59 图3：开关是活的——值变了且任务在跑，立刻按新值显/隐
+		# 正在跑的工作浏览器，不用等任务重开；验证码等待期间不碰窗口。
+		try:
+			old_show = bool((load_config(CONFIG_PATH).get("ui") or {}).get("show_delivery_browser", False))
+		except Exception:
+			old_show = False
+		new_show = bool((data.get("ui") or {}).get("show_delivery_browser", False))
+
 		# Write YAML (backend exclusively owns YAML serialization)
 		reclassified = _write_config(data)
+
+		if new_show != old_show:
+			try:
+				from bosshunter.browser import (
+					activate_work_browser,
+					minimize_work_browser,
+					set_show_browser,
+					verification_hold_active,
+				)
+
+				if task_runner.active_task() is not None and not verification_hold_active():
+					set_show_browser(new_show)
+					if new_show:
+						activate_work_browser()
+					else:
+						minimize_work_browser()
+			except Exception:
+				pass
 
 		payload = {"success": True, "message": "配置已保存"}
 		if reclassified:
