@@ -77,9 +77,13 @@ function parseCreatedAt(createdAt: string) {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-function matchesCreatedWithin(createdAt: string, createdWithin: string) {
+/** v62：与后端同一口径——today 是本地自然日；3d/7d/30d 是“今天 0 点
+ * 往前推 N 天”（不是滚动 N×24 小时）。已投出岗位优先按投出时间
+ * （sent_at）算，没投出的才按采集时间（created_at）算。 */
+function matchesCreatedWithin(job: Job, createdWithin: string) {
   if (!createdWithin) return true
-  const created = parseCreatedAt(createdAt)
+  const sentAt = (job as { sent_at?: string | null }).sent_at
+  const created = parseCreatedAt(sentAt || job.created_at)
   if (!created) return false
   const now = new Date()
   if (createdWithin === 'today') {
@@ -87,8 +91,9 @@ function matchesCreatedWithin(createdAt: string, createdWithin: string) {
       && created.getMonth() === now.getMonth()
       && created.getDate() === now.getDate()
   }
-  const days = createdWithin === '3d' ? 3 : 7
-  return now.getTime() - created.getTime() <= days * 24 * 60 * 60 * 1000
+  const days = createdWithin === '3d' ? 3 : createdWithin === '30d' ? 30 : 7
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  return created.getTime() >= startOfToday.getTime() - days * 24 * 60 * 60 * 1000
 }
 
 export function filterJobs(jobs: Job[], filters: JobFilters) {
@@ -100,7 +105,7 @@ export function filterJobs(jobs: Job[], filters: JobFilters) {
   const salaryEnabled = salaryMin !== null || salaryMax !== null
 
   return jobs.filter(job => {
-    if (!matchesCreatedWithin(job.created_at, filters.createdWithin)) return false
+    if (!matchesCreatedWithin(job, filters.createdWithin)) return false
     if (keyword) {
       const searchable = [job.title, job.company, job.jd, job.score_reason]
         .join('\n')

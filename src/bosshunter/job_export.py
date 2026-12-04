@@ -148,9 +148,11 @@ def _filtered_rows(conn: sqlite3.Connection, filters: dict[str, Any] | None = No
 	created_within = str(filters.get("created_within") or "").strip()
 	if created_within == "today":
 		conditions.append("created_at >= datetime('now', 'localtime', 'start of day', 'utc')")
-	elif created_within in {"3d", "7d"}:
-		days = 3 if created_within == "3d" else 7
-		conditions.append(f"created_at >= datetime('now', '-{days} days')")
+	elif created_within in {"3d", "7d", "30d"}:
+		days = {"3d": 3, "7d": 7, "30d": 30}[created_within]
+		# v62：与列表同一口径——当天 0 点往前推 N 天（本地自然日），
+		# 不是滚动 N×24 小时；否则导出与列表筛出来的岗位对不上。
+		conditions.append(f"created_at >= datetime('now', 'localtime', 'start of day', '-{days} days', 'utc')")
 	elif created_within:
 		raise ValueError("created_within 参数无效")
 	query = "SELECT * FROM jobs"

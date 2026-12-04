@@ -15,6 +15,9 @@ export interface FormattedStopReason {
 
 const KNOWN_REASONS: Record<string, { text: string; tone: StopReasonTone }> = {
   daily_limit: { text: '已达到设置的投递上限，明天继续', tone: 'expected' },
+  // v62：单平台上限（默认 80/天）满了不是全局上限满了——两个码分开，
+  // 不然“BOSS 投满 80”会被说成“已达到设置的投递上限（150 个/天）”。
+  daily_platform_limit: { text: '已达到单平台投递上限，明天继续', tone: 'expected' },
   no_ready_jobs: { text: '没有能投的岗位了', tone: 'expected' },
   stopped: { text: '已按你的要求停下', tone: 'expected' },
   user_stopped: { text: '已按你的要求停下', tone: 'expected' },
@@ -49,9 +52,17 @@ const EXPECTED_CHINESE_MARKERS = [
 
 const HAS_CJK = /[\u4e00-\u9fff]/
 
+export interface StopReasonOptions {
+  /** 撞上单平台上限的那家平台中文名（如“BOSS 直聘”），有才显示。 */
+  platformLabel?: string | null
+  /** 那家平台的单日上限（如 80）。 */
+  platformLimit?: number | null
+}
+
 export function formatStopReason(
   reason: string | undefined | null,
   dailyLimit?: number | null,
+  options?: StopReasonOptions,
 ): FormattedStopReason {
   const raw = (reason ?? '').trim()
   if (!raw) return { text: '', tone: 'expected' }
@@ -59,6 +70,16 @@ export function formatStopReason(
   if (known) {
     if (raw === 'daily_limit' && typeof dailyLimit === 'number' && dailyLimit > 0) {
       return { text: `已达到设置的投递上限（${dailyLimit} 个/天），明天继续`, tone: 'expected' }
+    }
+    if (raw === 'daily_platform_limit') {
+      // v62：说清是哪一家满了、那家上限是多少；没给平台信息时才用笼统说法。
+      const label = (options?.platformLabel || '').trim()
+      const limit = options?.platformLimit
+      if (label && typeof limit === 'number' && limit > 0) {
+        return { text: `已达到单平台投递上限（${label} ${limit} 个/天），明天继续`, tone: 'expected' }
+      }
+      if (label) return { text: `已达到单平台投递上限（${label}），明天继续`, tone: 'expected' }
+      return { ...known }
     }
     return { ...known }
   }

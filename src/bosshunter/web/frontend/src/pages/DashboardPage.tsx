@@ -50,6 +50,7 @@ import {
   type JobFilters,
 } from '@/lib/jobFilters'
 import { getActionLabel, getStatusLabel, isAppliedJobStatus, STATUS_LABELS } from '@/lib/status'
+import { greetingSourceLabel } from '@/lib/greetingSource'
 import { describeGreetTaskOutcome, greetPauseReasonLabel } from '@/lib/greetTask'
 import { cn } from '@/lib/utils'
 import {
@@ -141,7 +142,7 @@ function taskStatusTitle(status: string) {
   return '现在到哪一步了'
 }
 
-function taskStopReasonLabel(reason?: string, dailyLimit?: number | null) {
+function taskStopReasonLabel(reason?: string, dailyLimit?: number | null, options?: { platformLabel?: string | null; platformLimit?: number | null }) {
   if (!reason) return ''
   // v59 supp3：和投递任务卡片同一份映射，内部英文码只显示中文。
   // daily_limit 在首页沿用原来的说法（带“今天能投的数量用完了”）。
@@ -150,7 +151,16 @@ function taskStopReasonLabel(reason?: string, dailyLimit?: number | null) {
       ? `今天能投的数量用完了（上限 ${dailyLimit} 个/天），没投的岗位都留着；明天额度恢复了再投。`
       : '今天能投的数量用完了，没投的岗位都留着；明天额度恢复了再投。'
   }
-  return formatStopReason(reason, dailyLimit).text
+  // v62：单平台上限满了要说清是哪一家、那家上限多少，别冒充全局上限。
+  if (reason === 'daily_platform_limit') {
+    const label = (options?.platformLabel || '').trim()
+    const limit = options?.platformLimit
+    if (label && typeof limit === 'number' && limit > 0) {
+      return `今天${label}能投的数量用完了（单平台上限 ${limit} 个/天），没投的岗位都留着；明天额度恢复了再投。`
+    }
+    return '今天有平台能投的数量用完了，没投的岗位都留着；明天额度恢复了再投。'
+  }
+  return formatStopReason(reason, dailyLimit, options).text
 }
 
 /** v60：停止原因卡片的底色跟着原因的语气走（formatStopReason 的 tone），
@@ -159,7 +169,7 @@ function taskStopReasonLabel(reason?: string, dailyLimit?: number | null) {
  * blocked/captcha 等 error → 红底，其他 → 中性底。 */
 function stopReasonToneClass(reason: string | undefined, dailyLimit: number | null): string {
   if (!reason) return 'bg-secondary text-primary'
-  if (reason === 'daily_limit') return 'border border-warning-border bg-warning-soft text-warning-strong'
+  if (reason === 'daily_limit' || reason === 'daily_platform_limit') return 'border border-warning-border bg-warning-soft text-warning-strong'
   if (formatStopReason(reason, dailyLimit).tone === 'error') return 'border border-danger-border bg-danger-soft text-danger'
   return 'bg-secondary text-primary'
 }
@@ -1661,7 +1671,7 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="font-black">{visibleTask.stop_reason === 'daily_limit' ? '这次没发出去' : '任务说明'}</div>
-                    <div className="mt-1">{taskStopReasonLabel(visibleTask.stop_reason, Number(visibleTask.metrics?.send_daily_limit) || null)}</div>
+                    <div className="mt-1">{taskStopReasonLabel(visibleTask.stop_reason, Number(visibleTask.metrics?.send_daily_limit) || null, { platformLabel: typeof visibleTask.metrics?.send_quota_platform === 'string' ? (PLATFORM_LABELS[visibleTask.metrics.send_quota_platform] || visibleTask.metrics.send_quota_platform) : null, platformLimit: Number(visibleTask.metrics?.send_platform_limit) || null })}</div>
                   </div>
                   {visibleTask.stop_reason === 'daily_limit' && (
                     <Button size="sm" variant="secondary" onClick={() => { window.location.href = '/config' }}>
@@ -2105,6 +2115,9 @@ function GreetingReviewCard({
         <span className="flex items-center gap-2">
           <span className={`min-w-0 flex-1 text-sm font-medium ${expanded ? 'break-words' : 'truncate'}`}>{job.company}｜{job.title}</span>
           <OutsourcingBadge job={job} />
+          {greetingSourceLabel(job.greeting_source) ? (
+            <span className="shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs text-primary">{greetingSourceLabel(job.greeting_source)}</span>
+          ) : null}
           <span className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${needsSelection ? 'bg-warning-soft text-warning' : 'text-muted'}`}>{selectionLabel}</span>
           <ChevronDown className={`h-4 w-4 shrink-0 text-muted transition-transform ${expanded ? 'rotate-180' : ''}`} />
         </span>

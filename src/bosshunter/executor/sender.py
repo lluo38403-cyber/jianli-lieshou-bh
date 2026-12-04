@@ -44,7 +44,7 @@ from bosshunter.browser import (
 from bosshunter.db import (
     get_db, get_jobs_ready_to_send, update_job_status, update_job_last_error,
     add_history, add_risk_event, set_platform_safety_lock,
-    count_sent_today, count_sent_today_by_platform,
+    count_bot_sent_today, count_bot_sent_today_by_platform, mark_job_sent,
     record_platform_login_state,
 )
 from bosshunter.ai.greeter import effective_greeting, generate_greetings
@@ -1617,6 +1617,19 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
         "failed_count": 0,
         "deferred_count": len(workbench_job_ids),
         "quota_deferred_count": 0,
+        # v62: 额度截掉要分开记——全局 daily_cap 截掉的和单平台上限
+        # （默认 80/天）截掉的是两回事，混在一起就是“未到 150 却报上限”。
+        "quota_deferred_global": 0,
+        "quota_deferred_platform": 0,
+        # 哪个平台先撞上单平台上限（平台 id，如 'boss'），以及当时那家
+        # 的上限值；前端据此说清是哪一家满了，而不是只报全局 150。
+        "quota_platform": "",
+        "quota_platform_limit": 0,
+        # 循环中途停下（停下/浏览器关闭/风控）时，还没轮到的岗位数：
+        # 单独一类，不再混进 paused_count 残差桶。
+        "not_attempted_count": 0,
+        # 循环内已处理（跳过/成功/失败）的岗位数：not_attempted 由它算。
+        "resolved_count": 0,
         "already_sent": 0,
         "same_company_skipped": 0,
         "daily_limit": 0,
@@ -1682,8 +1695,10 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     interval_min = throttle_config.get("interval_min", 60)
     interval_max = throttle_config.get("interval_max", 180)
 
-    # Count today's sent (local day, not UTC).
-    already_sent = count_sent_today(db)
+    # Count today's bot sends (local day, not UTC). Quota counts only what
+    # the bot itself sent: manual marks are real sends for display, but
+    # they were sent by the user outside the bot and must not eat the cap.
+    already_sent = count_bot_sent_today(db)
 
     remaining_quota = daily_limit - already_sent if daily_cap_enabled else None
     send_report["already_sent"] = already_sent
@@ -1692,35 +1707,31 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     if remaining_quota is not None and remaining_quota <= 0:
         console.print(f"[yellow]今日已达发送上限 ({daily_limit})[/yellow]")
         send_report["quota_deferred_count"] = len(jobs)
+        send_report["quota_deferred_global"] = len(jobs)
         send_report["stop_reason"] = "daily_limit"
         db.close()
         return 0
 
     per_platform_limits = platform_daily_limits(throttle_config)
     send_report["per_platform_limits"] = per_platform_limits
+    # sent_by_platform: 本轮开始前各平台今天已投出的实数（去重后）。
+    # 发前切片不再“预占”：只按全局上限截，单平台上限在循环内按实际
+    # 发送结果逐个判——发前被跳过/失败的岗位不再白白消耗名额。
     sent_by_platform: dict[str, int] = {}
     for job in jobs:
         platform = str(job.get("source_platform") or "boss").strip() or "boss"
         if platform not in sent_by_platform:
-            sent_by_platform[platform] = count_sent_today_by_platform(db, platform)
+            sent_by_platform[platform] = count_bot_sent_today_by_platform(db, platform)
     jobs_to_send: list[dict] = []
-    quota_deferred = 0
+    quota_deferred_global = 0
     for job in jobs:
         if remaining_quota is not None and len(jobs_to_send) >= remaining_quota:
-            quota_deferred += 1
+            quota_deferred_global += 1
             continue
-        platform = str(job.get("source_platform") or "boss").strip() or "boss"
-        if sent_by_platform.get(platform, 0) >= per_platform_limits.get(platform, 80):
-            console.print(
-                f"[yellow]今日 {platform_display_name(platform)} 已达单平台上限 "
-                f"({per_platform_limits.get(platform, 80)})，其余岗位留到明天[/yellow]"
-            )
-            quota_deferred += 1
-            continue
-        sent_by_platform[platform] = sent_by_platform.get(platform, 0) + 1
         jobs_to_send.append(job)
     send_report["scheduled_count"] = len(jobs_to_send)
-    send_report["quota_deferred_count"] = quota_deferred
+    send_report["quota_deferred_global"] = quota_deferred_global
+    send_report["quota_deferred_count"] = quota_deferred_global
     if send_report["quota_deferred_count"]:
         send_report["stop_reason"] = "daily_limit"
     throttle = RequestThrottle(delay_min=interval_min, delay_max=interval_max)
@@ -1869,11 +1880,13 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
             activity_guard = config.get("_workbench_greeting_activity")
             with activity_guard(job["id"], "sending") if callable(activity_guard) else nullcontext(True) as acquired:
                 if not acquired:
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                     progress.update(task, advance=1)
                     continue
                 if callable(activity_guard):
                     row = db.execute("SELECT * FROM jobs WHERE id = ? AND deleted_at IS NULL", (job["id"],)).fetchone()
                     if row is None or row["status"] not in {"ready", "approved"} or row["greeting_selection"] == "pending":
+                        send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                         progress.update(task, advance=1)
                         continue
                     job = dict(row)
@@ -1885,6 +1898,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 platform = str(job.get("source_platform") or "boss").strip() or "boss"
                 if breaker.is_suspended(platform):
                     console.print(f"[yellow]    ! {platform_display_name(platform)}今日已挂起（连续失败触发熔断），跳过[/yellow]")
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                     progress.update(task, advance=1)
                     continue
                 # v57 图1：这家公司已经投过别的岗位——默认跳过，不开浏览器、
@@ -1892,10 +1906,34 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 same_company = _find_same_company_sent_job(db, job)
                 if same_company is not None:
                     send_report["same_company_skipped"] = int(send_report.get("same_company_skipped", 0) or 0) + 1
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                     skip_detail = f"{same_company['company']}｜{same_company['title']} 已投过，跳过"
                     console.print(f"[yellow]跳过岗位：{current_job}（{skip_detail}）[/yellow]")
                     if callable(workbench_log):
                         workbench_log(f"跳过：{current_job}（{skip_detail}）")
+                    report_send_progress()
+                    progress.update(task, advance=1)
+                    continue
+                # v62：单平台上限在循环内、按实际发送结果逐个判。发前切片
+                # 只截全局上限，不再给每个岗位“预占”单平台名额：同公司
+                # 跳过、熔断跳过、发前被滤掉的岗位不再白白消耗名额；只
+                # 有真正发出去的才在成功时把 sent_by_platform +1。
+                platform_limit = per_platform_limits.get(platform, 80)
+                if sent_by_platform.get(platform, 0) >= platform_limit:
+                    send_report["quota_deferred_platform"] = int(send_report.get("quota_deferred_platform", 0) or 0) + 1
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
+                    if not send_report.get("quota_platform"):
+                        send_report["quota_platform"] = platform
+                        send_report["quota_platform_limit"] = platform_limit
+                    console.print(
+                        f"[yellow]今日 {platform_display_name(platform)} 已达单平台上限 "
+                        f"({platform_limit})，其余岗位留到明天[/yellow]"
+                    )
+                    if callable(workbench_log):
+                        workbench_log(
+                            f"跳过：{current_job}（今日 {platform_display_name(platform)}"
+                            f"已达单平台上限 {platform_limit} 个）"
+                        )
                     report_send_progress()
                     progress.update(task, advance=1)
                     continue
@@ -1904,6 +1942,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     update_job_last_error(db, job["id"], "该岗位没有已生成的招呼语，无法发送", "no_greeting")
                     send_report["attempted_count"] += 1
                     send_report["failed_count"] += 1
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                     progress.update(task, advance=1)
                     continue
 
@@ -1941,6 +1980,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 # 岗位，直接跳过：不计失败、不改岗位状态、不触发退避/熔断。
                 if result_data.get("error") == SAME_COMPANY_ALREADY_GREETED:
                     send_report["same_company_skipped"] = int(send_report.get("same_company_skipped", 0) or 0) + 1
+                    send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
                     skip_detail = result_data.get("history_detail") or "这家公司已沟通过其他岗位，跳过"
                     console.print(f"[yellow]跳过岗位：{current_job}（{skip_detail}）[/yellow]")
                     if callable(workbench_log):
@@ -1953,6 +1993,7 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                     continue
 
                 send_report["attempted_count"] += 1
+                send_report["resolved_count"] = int(send_report.get("resolved_count", 0) or 0) + 1
 
                 if not result_data.get("success"):
                     console.print(f"[yellow]    ! 发送失败，已记录并关闭任务页面: {result_data.get('error', 'unknown')}[/yellow]")
@@ -1963,8 +2004,11 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 if result_data.get("success"):
                     throttle.mark()
                     update_job_status(db, job["id"], "sent")
+                    mark_job_sent(db, job["id"])
                     update_job_last_error(db, job["id"], "")
                     add_history(db, job["id"], "sent", greeting[:50])
+                    # 只有真正发出去的才占单平台名额（循环内判上限的依据）。
+                    sent_by_platform[platform] = sent_by_platform.get(platform, 0) + 1
                     # 投递成功说明这个平台现在是登录着的：把登录态写新鲜，
                     # 首页就不再因为巡检跳过任务期而显示“还没查过”。
                     # 只写登录态、不碰熔断，写失败也不影响投递。
@@ -2104,6 +2148,18 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
     console.print(f"\n[green]✓ 成功发送 {sent_count} 条[/green]")
     report_total = len(workbench_job_ids) if workbench_job_ids else len(jobs)
     send_report["sent_count"] = sent_count
+    # v62：额度截掉 = 全局 + 单平台，两类分开记；未轮到的单独一类，
+    # 不再混进 deferred 的残差里。stop_reason 也分开：只有单平台
+    # 满了、全局没满时才报 daily_platform_limit。
+    send_report["quota_deferred_count"] = int(send_report.get("quota_deferred_global", 0) or 0) + int(
+        send_report.get("quota_deferred_platform", 0) or 0
+    )
+    send_report["not_attempted_count"] = max(
+        len(ordered_jobs) - int(send_report.get("resolved_count", 0) or 0), 0
+    )
+    if send_report["quota_deferred_platform"] and not send_report["quota_deferred_global"]:
+        if send_report.get("stop_reason") in (None, "daily_limit"):
+            send_report["stop_reason"] = "daily_platform_limit"
     send_report["deferred_count"] = max(
         report_total - sent_count - send_report["failed_count"],
         0,

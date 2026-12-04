@@ -24,6 +24,7 @@ from bosshunter.ai.credentials import (
 	get_ai_base_url_source,
 	get_ai_service,
 	get_relay_health,
+	get_relay_token,
 	get_relay_url,
 	get_service_credentials,
 )
@@ -239,6 +240,20 @@ def _check_ai_connection(config: dict, required: bool) -> list[dict[str, str]]:
 		# 云端中转：不需要本地 Key，只探健康接口；任何异常都只提示
 		# warning，不拦启动；任务失败时回落本地规则。
 		severity = "warning"
+		# v62：健康接口通不等于能生成——relay_token 为空时调用方会直接
+		# 报配置错、招呼语全部回落固定文案；这里先验 token，失败就明说，
+		# 而不是只报一句笼统的 warning。
+		if not get_relay_token(config):
+			return [
+				_check(
+					"ai_connection",
+					"AI 接口连接",
+					"warning",
+					"中转未配置鉴权信息，招呼语将全部回落固定文案",
+					"云端中转地址通了，但没有配鉴权信息（relay_token 为空）：智能定制打招呼不会生效，所有招呼语都用固定文案；请联系管理员配置中转鉴权信息。",
+					"config",
+				)
+			]
 		health = get_relay_health(config, timeout=8)
 		if health and health.get("ok"):
 			provider = str(health.get("provider") or "云端中转").strip() or "云端中转"

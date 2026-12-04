@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import time
 
 from bosshunter.config import AI_SERVICE_PRESETS
 from bosshunter.lazy_module import lazy_module
@@ -837,38 +838,65 @@ def call_relay_text(
 
     No provider key is involved locally: the relay authenticates with the
     App-Token (``X-App-Token``) and returns OpenAI-compatible JSON.
-    Returns None only when the relay is not configured (no URL/token);
-    every other failure raises AIRequestError so callers can fall back.
+    v62: a missing relay_token is a configuration error, not a silent
+    None — callers must be able to tell "not configured" apart from
+    "the relay returned nothing", otherwise every greeting silently
+    falls back to the fixed text and nobody can tell why. Network
+    failures and 502/503/429 are retried (up to 3 attempts, backoff);
+    401 is never retried. Every other failure raises AIRequestError
+    so callers can fall back.
     """
     ai_cfg = config.get("ai", {}) if isinstance(config, dict) else {}
     relay_url = get_relay_url(config)
     relay_token = get_relay_token(config)
-    if not relay_url or not relay_token:
-        return None
+    if not relay_token:
+        # No request is made: there is nothing to authenticate with.
+        raise AIRequestError(
+            "relay_not_configured",
+            "云端中转未配置鉴权信息，招呼语将全部回落固定文案",
+        )
 
     request_timeout = _coerce_timeout(
         timeout if timeout is not None else ai_cfg.get("timeout_seconds", 180), 180
     )
-    try:
-        response = httpx.post(
-            f"{relay_url.rstrip('/')}/api/ai/chat",
-            headers={"X-App-Token": relay_token, "Content-Type": "application/json"},
-            json={
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-                "max_tokens": max_tokens,
-            },
-            timeout=request_timeout,
-            trust_env=False,
-        )
-    except httpx.RequestError as exc:
-        raise AIRequestError("relay_unavailable", "无法连接云端中转") from exc
-    if response.status_code == 401:
-        raise AIRequestError("relay_auth", "中转鉴权失败", 401)
-    if response.status_code == 429:
-        raise AIRequestError("relay_rate_limited", "中转限流，请稍后重试", 429)
-    if response.status_code in {502, 503}:
-        raise AIRequestError("relay_upstream", "中转上游失败", response.status_code)
+    response = None
+    last_error: AIRequestError | None = None
+    for attempt in range(3):
+        try:
+            response = httpx.post(
+                f"{relay_url.rstrip('/')}/api/ai/chat",
+                headers={"X-App-Token": relay_token, "Content-Type": "application/json"},
+                json={
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                    "max_tokens": max_tokens,
+                },
+                timeout=request_timeout,
+                trust_env=False,
+            )
+        except httpx.RequestError as exc:
+            last_error = AIRequestError("relay_unavailable", "无法连接云端中转")
+            last_error.__cause__ = exc
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise last_error from exc
+        if response.status_code == 401:
+            raise AIRequestError("relay_auth", "中转鉴权失败", 401)
+        if response.status_code == 429:
+            last_error = AIRequestError("relay_rate_limited", "中转限流，请稍后重试", 429)
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise last_error
+        if response.status_code in {502, 503}:
+            last_error = AIRequestError("relay_upstream", "中转上游失败", response.status_code)
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise last_error
+        break
+    assert response is not None
     try:
         response.raise_for_status()
         payload = response.json()

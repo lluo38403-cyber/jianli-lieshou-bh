@@ -6,6 +6,8 @@ interface JobSearchResponse {
   items: Job[]
   total: number
   all_total: number
+  /** v62：今日已投出（后端 count_sent_today，本地自然日、去重）。 */
+  sent_today?: number
   city_options?: string[]
   limit: number
   offset: number
@@ -61,6 +63,7 @@ export function useJobSearch(
   const [items, setItems] = useState<Job[]>([])
   const [total, setTotal] = useState(0)
   const [allTotal, setAllTotal] = useState(0)
+  const [sentToday, setSentToday] = useState(0)
   const [cityOptions, setCityOptions] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -100,6 +103,7 @@ export function useJobSearch(
         setItems(data.items)
         setTotal(data.total)
         setAllTotal(data.all_total)
+        setSentToday(typeof data.sent_today === 'number' ? data.sent_today : 0)
         setCityOptions(data.city_options || [])
         setLastRefreshedAt(new Date())
         setError('')
@@ -130,5 +134,5 @@ export function useJobSearch(
     }
   }, [debouncedQuery, filters.minScore, filters.salaryMin, filters.salaryMax, filters.status, filters.createdWithin, filters.sourcePlatform, filters.city, filters.education, filters.recruitmentType, page, pageSize, sortBy, sortOrder, revision, appliedOnly, pollIntervalMs])
 
-  return { items, total, allTotal, cityOptions, loading, error, lastRefreshedAt, refresh }
+  return { items, total, allTotal, sentToday, cityOptions, loading, error, lastRefreshedAt, refresh }
 }

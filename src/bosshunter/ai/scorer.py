@@ -768,6 +768,12 @@ def _request_score(
             # 不中断整批（#101 回归：整批暂停仅留给鉴权/额度/限流/网络等服务级故障）。
             _notify(config, f"{job['company']}｜{job['title']} 的 AI 回答没有文本内容，正在重试。")
             response = None
+        elif exc.kind == "relay_not_configured":
+            # v62：中转 token 没配不是服务故障，是“没配 AI”——按无响应
+            # 走本地规则，不暂停整批（和以前 call_relay_text 返回 None
+            # 时的行为一致；saw_error 复位，否则会被判成 AI 层失败）。
+            saw_error = False
+            response = None
         else:
             # str(exc) 现在带 kind/status_code，UI 才能区分限流/鉴权/额度等失败原因（issue #101）。
             return ScoreOutcome(pause_reason=str(exc))

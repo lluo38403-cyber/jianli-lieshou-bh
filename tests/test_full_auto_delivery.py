@@ -366,8 +366,13 @@ class DailyLimitTests(unittest.TestCase):
             db_path = Path(tmp) / "jobs.db"
             db = get_db(db_path)
             _seed_job(db, "boss-1", status="ready", score=80, greeting="您好")
-            for _ in range(120):
-                add_history(db, "boss-1", "sent", "测试已发")
+            # v62：当日已投按岗位去重——120 条必须来自 120 个不同岗位；
+            # 同一岗位记 120 条只算 1 个（旧测试刷的是同一岗位，是旧
+            # COUNT(*) 口径的产物）。
+            for index in range(120):
+                job_id = f"sent-{index}"
+                _seed_job(db, job_id, status="sent", score=80, greeting="您好")
+                add_history(db, job_id, "sent", "测试已发")
             db.close()
             config = {"throttle": {"daily_limit": 120}}
             with patch.object(sender, "_send_greeting_once") as outbound:

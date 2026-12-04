@@ -154,6 +154,8 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             score_reason TEXT,
             greeting TEXT,
             status TEXT DEFAULT 'pending',
+            sent_at TIMESTAMP NULL,
+            greeting_source TEXT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
@@ -227,6 +229,7 @@ def _init_tables(conn: sqlite3.Connection) -> None:
     _migrate_v1_3(conn)
     _migrate_v1_4(conn)
     _migrate_v1_5(conn)
+    _migrate_v1_6(conn)
     _migrate_outsourcing(conn)
     _migrate_platform_access_events(conn)
     _init_scoring_runs(conn)
@@ -479,7 +482,7 @@ def mark_external_jobs_sent(conn: sqlite3.Connection, job_ids: Any, *, confirmed
             platform_label = platform_labels.get(platform, platform)
             detail = f"用户在{platform_label}完成投递后手动标记"
             conn.execute(
-                "UPDATE jobs SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL",
+                "UPDATE jobs SET status = 'sent', sent_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND deleted_at IS NULL",
                 (job_id,),
             )
             conn.execute(
@@ -762,8 +765,15 @@ def save_generated_greeting_preview(
     selection: str,
     expected_greeting: str = "",
     expected_status: str = "",
+    greeting_source: str = "",
 ) -> bool:
-    """Save variants and ready status atomically, only for the unreviewed snapshot."""
+    """Save variants and ready status atomically, only for the unreviewed snapshot.
+
+    greeting_source ('ai' | 'fixed' | 'fixed_fallback' | 'no_resume')
+    records where the stored text came from so the list can show an
+    AI / fixed / fallback badge and reports can stop counting fallback
+    text as AI-generated.
+    """
     status_sql, status_params = _status_placeholders(GREETING_ALLOWED_STATUSES)
     conditions = [
         "id = ?", "deleted_at IS NULL", "greeting_reviewed_at IS NULL",
@@ -774,6 +784,10 @@ def save_generated_greeting_preview(
         json.dumps(style_issues, ensure_ascii=False), selection,
         job_id, *status_params, expected_greeting,
     ]
+    source_clause = ""
+    if greeting_source:
+        source_clause = ", greeting_source = ?"
+        params.insert(5, str(greeting_source))
     if expected_status:
         conditions.append("status = ?")
         params.append(expected_status)
@@ -781,7 +795,7 @@ def save_generated_greeting_preview(
         f"""
         UPDATE jobs
         SET greeting = ?, greeting_original = ?, greeting_optimized = ?,
-            greeting_style_issues = ?, greeting_selection = ?,
+            greeting_style_issues = ?, greeting_selection = ?{source_clause},
             status = 'ready', updated_at = CURRENT_TIMESTAMP
         WHERE {' AND '.join(conditions)}
         """,
@@ -1331,6 +1345,49 @@ def _migrate_v1_5(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v1_6(conn: sqlite3.Connection) -> None:
+    """v62: add jobs.sent_at (real send time) + jobs.greeting_source.
+
+    sent_at is the single source of truth for "when was this job sent":
+    history only keeps it implicitly (action='sent'/'manual_sent' rows).
+    Backfill: earliest sent/manual_sent history row per job. Never use
+    last_activity_at / updated_at as a substitute — both are refreshed by
+    scoring, edits and status changes.
+    greeting_source records where the stored greeting came from:
+    'ai' | 'fixed' (switch off, intentional) | 'fixed_fallback' (AI failed
+    and fell back) | 'no_resume' (no resume, fell back to fixed text).
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "sent_at" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN sent_at TIMESTAMP NULL")
+    if "greeting_source" not in cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN greeting_source TEXT NULL")
+    conn.execute(
+        "UPDATE jobs SET sent_at = ("
+        "  SELECT MIN(h.created_at) FROM history h"
+        "  WHERE h.job_id = jobs.id AND h.action IN ('sent', 'manual_sent')"
+        ") WHERE sent_at IS NULL AND EXISTS ("
+        "  SELECT 1 FROM history h"
+        "  WHERE h.job_id = jobs.id AND h.action IN ('sent', 'manual_sent')"
+        ")"
+    )
+    conn.commit()
+
+
+def mark_job_sent(conn: sqlite3.Connection, job_id: str) -> None:
+    """Stamp a job's real send time (local-day accounting reads this).
+
+    Only stamps once: a re-send / status rewrite must not move the
+    original send time. Callers write the history row separately.
+    """
+    conn.execute(
+        "UPDATE jobs SET sent_at = COALESCE(sent_at, CURRENT_TIMESTAMP)"
+        " WHERE id = ? AND deleted_at IS NULL",
+        (str(job_id),),
+    )
+    conn.commit()
+
+
 def _migrate_outsourcing(conn: sqlite3.Connection) -> None:
     """Add outsourcing columns, independently of main's numbered migrations.
 
@@ -1606,24 +1663,76 @@ def get_active_platform_safety_lock(conn: sqlite3.Connection) -> dict[str, str] 
     return {"reason": str(row["reason"]), "locked_until": locked_until.isoformat()}
 
 
-def count_sent_today(conn: sqlite3.Connection) -> int:
-    """How many sends happened today (local calendar day, not UTC)."""
-    row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM history "
-        "WHERE action='sent' AND date(created_at, 'localtime') = date('now', 'localtime')"
-    ).fetchone()
+def _count_sent_today(
+    conn: sqlite3.Connection,
+    platform: str | None = None,
+    *,
+    include_manual: bool = True,
+) -> int:
+    """Shared core for the sent-today counts (local calendar day, not UTC).
+
+    COUNT(DISTINCT job_id) — a job re-sent / retried must not count twice,
+    and rows of soft-deleted (recycled) jobs must not count.
+    include_manual=True counts user-confirmed manual sends ('manual_sent')
+    as well; False counts only bot sends ('sent').
+    """
+    actions = "('sent', 'manual_sent')" if include_manual else "('sent')"
+    if platform is None:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT h.job_id) AS cnt FROM history h "
+            "JOIN jobs j ON j.id = h.job_id "
+            f"WHERE h.action IN {actions} AND j.deleted_at IS NULL "
+            "AND date(h.created_at, 'localtime') = date('now', 'localtime')"
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT h.job_id) AS cnt FROM history h JOIN jobs j ON j.id = h.job_id "
+            f"WHERE h.action IN {actions} AND j.source_platform = ? "
+            "AND j.deleted_at IS NULL "
+            "AND date(h.created_at, 'localtime') = date('now', 'localtime')",
+            (str(platform or "boss"),),
+        ).fetchone()
     return int(row["cnt"] if row else 0)
+
+
+def count_sent_today(conn: sqlite3.Connection) -> int:
+    """How many distinct jobs were sent today (local calendar day, not UTC).
+
+    v62: display definition — both real sends ('sent') and user-confirmed
+    manual sends ('manual_sent') count, because a manual mark is a real
+    send. This is the number behind the "今日已投出" badge. It is NOT the
+    quota number: see count_bot_sent_today.
+    """
+    return _count_sent_today(conn)
 
 
 def count_sent_today_by_platform(conn: sqlite3.Connection, platform: str) -> int:
-    """How many sends one platform did today (local calendar day)."""
-    row = conn.execute(
-        "SELECT COUNT(*) AS cnt FROM history h JOIN jobs j ON j.id = h.job_id "
-        "WHERE h.action='sent' AND j.source_platform = ? "
-        "AND date(h.created_at, 'localtime') = date('now', 'localtime')",
-        (str(platform or "boss"),),
-    ).fetchone()
-    return int(row["cnt"] if row else 0)
+    """How many distinct jobs one platform sent today (local calendar day).
+
+    Same display definition as count_sent_today: DISTINCT job_id, manual
+    sends included, soft-deleted jobs excluded.
+    """
+    return _count_sent_today(conn, platform)
+
+
+def count_bot_sent_today(conn: sqlite3.Connection) -> int:
+    """How many distinct jobs the bot itself sent today (local day).
+
+    v62: quota definition — only bot sends ('sent'). A manual mark means
+    the user sent the job themselves outside the bot, so it must not eat
+    the bot's daily cap or per-platform quota (test_web_api_routes:
+    manual-sent records an external send without using BOSS quota).
+    """
+    return _count_sent_today(conn, include_manual=False)
+
+
+def count_bot_sent_today_by_platform(conn: sqlite3.Connection, platform: str) -> int:
+    """How many distinct jobs the bot itself sent for one platform today.
+
+    Same quota definition as count_bot_sent_today: 'sent' only, DISTINCT
+    job_id, soft-deleted jobs excluded.
+    """
+    return _count_sent_today(conn, platform, include_manual=False)
 
 
 def create_verification_hold(
@@ -1904,16 +2013,19 @@ def get_funnel_stats(conn: sqlite3.Connection, *, today: bool = False) -> dict[s
 
 
 def get_daily_activity(conn: sqlite3.Connection, days: int = 7) -> list[dict]:
-    """Get daily activity for last N days."""
+    """Get daily activity for last N days (local calendar days, matching
+    count_sent_today — previously grouped by UTC date, so a late-night
+    send landed on the wrong day)."""
+    days = max(int(days), 1)
     rows = conn.execute("""
-        SELECT date(h.created_at) as day, h.action, COUNT(*) as cnt
+        SELECT date(h.created_at, 'localtime') as day, h.action, COUNT(*) as cnt
         FROM history h
         JOIN jobs j ON h.job_id = j.id
-        WHERE h.created_at >= date('now', ?)
+        WHERE date(h.created_at, 'localtime') >= date('now', 'localtime', ?)
           AND j.deleted_at IS NULL
-        GROUP BY date(h.created_at), h.action
+        GROUP BY date(h.created_at, 'localtime'), h.action
         ORDER BY day DESC
-    """, (f"-{days} days",)).fetchall()
+    """, (f"-{days - 1} days",)).fetchall()
     return [dict(row) for row in rows]
 
 

@@ -96,6 +96,10 @@ class RelayStubHandler(BaseHTTPRequestHandler):
 				return self._send_json(502, {"error": "upstream failed"})
 			if mode == "upstream_503":
 				return self._send_json(503, {"error": "ai disabled"})
+			if mode == "flaky_502_once":
+				type(self).flaky_hits = getattr(type(self), "flaky_hits", 0) + 1
+				if type(self).flaky_hits == 1:
+					return self._send_json(502, {"error": "upstream failed"})
 			if mode == "empty":
 				return self._send_json(200, {"choices": []})
 			if mode == "output_text":
@@ -220,13 +224,36 @@ class RelayClientTests(unittest.TestCase):
 			call_relay_text("请打招呼", config, 100)
 		self.assertEqual(caught.exception.kind, "relay_unavailable")
 
-	def test_missing_token_returns_none(self):
+	def test_missing_token_raises_not_configured(self):
+		# v62：token 为空是配置类错误，不再静默 return None——调用方
+		# 必须能区分“没配 token”和“中转空响应”，否则招呼语全部静默
+		# 回落固定文案、谁也看不出来为什么。
 		config = self._relay_config(relay_token="")
-		self.assertIsNone(call_relay_text("请打招呼", config, 100))
+		with self.assertRaises(AIRequestError) as caught:
+			call_relay_text("请打招呼", config, 100)
+		self.assertEqual(caught.exception.kind, "relay_not_configured")
 		self.assertEqual(self._chat_requests(), [])
 		config = self._relay_config()
 		del config["ai"]["relay_token"]
-		self.assertIsNone(call_relay_text("请打招呼", config, 100))
+		with self.assertRaises(AIRequestError) as caught:
+			call_relay_text("请打招呼", config, 100)
+		self.assertEqual(caught.exception.kind, "relay_not_configured")
+
+	def test_transient_502_is_retried_then_succeeds(self):
+		# v62：502/503/429 与网络失败最多重试 3 次；一次抖动不应直接回落。
+		RelayStubHandler.mode = "flaky_502_once"
+		RelayStubHandler.flaky_hits = 0
+		RelayStubHandler.text = "ok"
+		result = call_relay_text("请打招呼", self._relay_config(), 100)
+		self.assertEqual(result, "ok")
+		self.assertEqual(len(self._chat_requests()), 2)
+
+	def test_401_is_not_retried(self):
+		RelayStubHandler.mode = "auth_error"
+		with self.assertRaises(AIRequestError) as caught:
+			call_relay_text("请打招呼", self._relay_config(), 100)
+		self.assertEqual(caught.exception.kind, "relay_auth")
+		self.assertEqual(len(self._chat_requests()), 1)
 
 	def test_call_ai_text_dispatches_to_relay(self):
 		RelayStubHandler.text = "中转回来的文本"

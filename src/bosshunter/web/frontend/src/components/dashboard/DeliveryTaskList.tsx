@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import type { DeliveryJob, WorkbenchTask } from '@/hooks/useDashboard'
-import { PLATFORM_SHORT_LABELS } from '@/lib/platforms'
+import { PLATFORM_LABELS, PLATFORM_SHORT_LABELS } from '@/lib/platforms'
 import { formatStopReason, formatJobError } from '@/lib/taskReason'
 import { deliveryTaskStatusText, visibleDeliveryTasks } from '@/lib/taskStatus'
 import { ShowBrowserSwitch } from '@/components/dashboard/ShowBrowserSwitch'
@@ -112,12 +112,25 @@ export function DeliveryTaskList({
             const success = formatCount(metrics.send_success)
             const failed = formatCount(metrics.send_failed)
             const deferred = formatCount(metrics.send_deferred)
-            const lastLog = task.logs?.[task.logs.length - 1]
+            // v62：卡片不再只展示最后一条日志——发送结果的三行分解
+            // （额度截掉/未轮到/其他原因）都在日志里，取最后三条一起展示；
+            // 额度数也按全局/单平台分别列出来，不再只留一个残差数。
+            const recentLogs = (task.logs ?? []).slice(-3)
+            const quotaGlobal = formatCount(metrics.send_quota_deferred_global)
+            const quotaPlatform = formatCount(metrics.send_quota_deferred_platform)
+            const notAttempted = formatCount(metrics.send_not_attempted)
+            const otherDeferred = formatCount(metrics.send_other_deferred)
+            const quotaTotal = (quotaGlobal ?? 0) + (quotaPlatform ?? 0)
+            const quotaPlatformId = typeof metrics.send_quota_platform === 'string' ? metrics.send_quota_platform : ''
+            const platformLimit = formatCount(metrics.send_platform_limit)
             // v59 supp3：停下来的原因只显示中文，内部英文码不上界面；
             // “达到上限”这类预期停止用普通提示样式，不用红色报错样式。
             const stopNoteRaw = task.stop_reason || (task.status === 'failed' ? task.error : '')
             const stopNote = stopNoteRaw
-              ? formatStopReason(stopNoteRaw, Number(task.metrics?.send_daily_limit) || null)
+              ? formatStopReason(stopNoteRaw, Number(task.metrics?.send_daily_limit) || null, {
+                  platformLabel: quotaPlatformId ? PLATFORM_LABELS[quotaPlatformId] || quotaPlatformId : null,
+                  platformLimit: platformLimit,
+                })
               : null
             return (
               <li key={task.id} className="rounded-xl border border-card-border bg-card px-3 py-2">
@@ -181,6 +194,9 @@ export function DeliveryTaskList({
                 {requested !== null && (
                   <p className="mt-1 text-xs text-muted">
                     共 {requested} 个 · 已投出 {success ?? 0} 个 · 没投出去 {failed ?? 0} 个 · 等下次 {deferred ?? 0} 个
+                    {quotaTotal > 0 && `（额度截掉 ${quotaTotal} 个：全局 ${quotaGlobal ?? 0} 个，单平台 ${quotaPlatform ?? 0} 个）`}
+                    {(notAttempted ?? 0) > 0 && ` · 还没轮到 ${notAttempted} 个`}
+                    {(otherDeferred ?? 0) > 0 && ` · 其他原因 ${otherDeferred} 个`}
                   </p>
                 )}
                 {/* v54 图10：正在等待时在这里显示 MM:SS 倒计时 + 跳过等待。 */}
@@ -193,7 +209,13 @@ export function DeliveryTaskList({
                     />
                   </div>
                 )}
-                {lastLog && <p className="mt-1 text-sm leading-6">{lastLog}</p>}
+                {recentLogs.length > 0 && (
+                  <div className="mt-1 space-y-0.5">
+                    {recentLogs.map((log, index) => (
+                      <p key={`${task.id}-log-${index}`} className="text-sm leading-6">{log}</p>
+                    ))}
+                  </div>
+                )}
                 {stopNote && <p className={`mt-1 text-xs ${stopNote.tone === 'expected' ? 'text-muted' : 'text-danger'}`}>停下来的原因：{stopNote.text}</p>}
                 <p className="mt-1 text-xs text-muted">{task.created_at}</p>
               </li>

@@ -328,7 +328,7 @@ it('shows the risk protection section, defaults to standard, and saves tier and 
   expect(saved.throttle.daily_cap).toBe(50)
 })
 
-it('notes the BOSS daily 150 application limit next to the daily cap', async () => {
+it('notes the global and per-platform daily limits next to the daily cap', async () => {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     const body = url === '/api/config'
@@ -337,7 +337,7 @@ it('notes the BOSS daily 150 application limit next to the daily cap', async () 
     return new Response(JSON.stringify(body), { status: 200 })
   }))
   render(<UpdateProvider><ConfigPage /></UpdateProvider>)
-  expect(await screen.findByText('BOSS 直聘普通账号每天只能投 150 个岗位，合理设置即可。')).toBeTruthy()
+  expect(await screen.findByText('每天能投的总数默认 120 个（“每日投递上限”里改）；每个平台每天还各有上限，默认都是 80 个——比如 BOSS 一家投满 80 个就停，只等明天，不算全局上限用完了。')).toBeTruthy()
 })
 
 it('explains the job-type toggle state in plain words and keeps the three buttons consistent', async () => {

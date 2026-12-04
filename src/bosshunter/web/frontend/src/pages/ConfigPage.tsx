@@ -41,6 +41,35 @@ export default function ConfigPage() {
   })
   const update = useUpdateContext()
   const [updateNote, setUpdateNote] = useState('')
+  // v62：开关刚打开时，已有文案的岗位不会自动重生成；点下面的按钮才
+  // 会重新生成（走 /api/workbench/greetings/regenerate-existing）。
+  const [regenerating, setRegenerating] = useState(false)
+  const [regenerateNote, setRegenerateNote] = useState('')
+  const handleRegenerateExisting = async () => {
+    setRegenerateNote('')
+    // 服务端按已保存的配置跑：开关刚拨动还没保存时先保存，保存失败就不跑。
+    if (dirty) {
+      const saved = await saveConfig()
+      if (!saved) {
+        setRegenerateNote('设置还没保存成功，先把设置保存了再重新生成。')
+        return
+      }
+    }
+    setRegenerating(true)
+    try {
+      const res = await fetch('/api/workbench/greetings/regenerate-existing', { method: 'POST' })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        setRegenerateNote(`已经开始重新生成 ${data.count} 个岗位的招呼语，人工确认过的文案不会动；生成完在首页任务里看结果。`)
+      } else {
+        setRegenerateNote(data.error || '重新生成没开始，请稍后再试。')
+      }
+    } catch {
+      setRegenerateNote('网络错误，重新生成没开始，请稍后再试。')
+    } finally {
+      setRegenerating(false)
+    }
+  }
   const [manualUpdateSignal, setManualUpdateSignal] = useState(0)
   const handleManualUpdateCheck = async () => {
     setUpdateNote('')
@@ -613,6 +642,15 @@ export default function ConfigPage() {
               <div>
                 <label className="text-xs text-foreground">智能定制打招呼（结合岗位与简历优化）</label>
                 <p className="mt-1 text-xs text-muted">默认关闭；开启后结合岗位与简历定制打招呼，生成失败时用固定文案继续投。</p>
+                {config.profile?.ai_greeting_enabled && (
+                  <div className="mt-2">
+                    <p className="text-xs text-muted">开关刚打开时，已有文案的岗位不会自动重生成，点这里才会用 AI 重新生成（人工确认过的文案不会动）。</p>
+                    <Button size="sm" variant="secondary" className="mt-1" disabled={regenerating || saving} onClick={() => void handleRegenerateExisting()}>
+                      {regenerating ? '正在开始重新生成…' : '为已有文案的岗位重新生成'}
+                    </Button>
+                    {regenerateNote && <p className="mt-1 text-xs text-muted">{regenerateNote}</p>}
+                  </div>
+                )}
               </div>
               <span data-tour="greeting-ai" className="shrink-0">
                 <Switch checked={config.profile?.ai_greeting_enabled ?? false} onChange={v => updateConfig('profile.ai_greeting_enabled', v)} aria-label="智能定制打招呼（结合岗位与简历优化）" />
@@ -689,7 +727,7 @@ export default function ConfigPage() {
                 <Switch checked={config.throttle?.daily_cap_enabled ?? true} onChange={v => updateConfig('throttle.daily_cap_enabled', v)} aria-label="每日投递上限开关" />
               </div>
             </div>
-            <p className="text-xs text-muted">BOSS 直聘普通账号每天只能投 150 个岗位，合理设置即可。</p>
+            <p className="text-xs text-muted">每天能投的总数默认 120 个（“每日投递上限”里改）；每个平台每天还各有上限，默认都是 80 个——比如 BOSS 一家投满 80 个就停，只等明天，不算全局上限用完了。</p>
             <p className="text-xs text-muted">换档位、开关马上生效，不用重启；下次投递就按新的来。“找新岗位的设置”里也能改档位和随机间隔，两边是同一组设置。</p>
           </div>
         </SectionCard>

@@ -4,6 +4,7 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Ban, CheckCircle2, ChevronDown, ChevronUp, ExternalLink, Trash2 } from 'lucide-react'
 import { getStatusLabel } from '@/lib/status'
+import { greetingSourceLabel } from '@/lib/greetingSource'
 import { PLATFORM_SHORT_LABELS } from '@/lib/platforms'
 import type { Job } from '@/hooks/useDashboard'
 import type { JobSortKey, JobSortOrder } from '@/hooks/useJobSearch'
@@ -343,7 +344,7 @@ export function JobsTable({ jobs, page, pageSize, total, onPageChange, selectedI
                               <p className="line-clamp-6 leading-6 text-muted">{job.jd || '没有'}</p>
                             </div>
                             <div className="rounded-2xl border border-card-border bg-card p-4">
-                              <p className="mb-2 text-xs font-black text-primary">打招呼的话</p>
+                              <p className="mb-2 text-xs font-black text-primary">打招呼的话{greetingSourceLabel(job.greeting_source) ? ` · ${greetingSourceLabel(job.greeting_source)}` : ''}</p>
                               <p className="line-clamp-6 whitespace-pre-wrap leading-6 text-muted">{job.effective_greeting || job.greeting || '还没写'}</p>
                             </div>
                             <div className="rounded-2xl border border-card-border bg-card p-4">

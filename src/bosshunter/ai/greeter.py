@@ -748,7 +748,12 @@ def greeting_config_error(config: dict) -> str:
 def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=None) -> int:
     """Generate greetings for approved jobs (or specific job_ids) with optional self-review.
 
-    Returns count generated. When ``job_ids`` is provided, only those jobs are
+    Returns the number of greetings saved this round (AI-generated +
+    fixed/fallback text): callers use it as "ready to send". The report
+    (``_workbench_greeting_report``) splits it — ``generated_count`` is
+    AI-generated only, ``fallback_count`` is fixed/fallback text — so a
+    round that silently fell back can never again look fully AI-made.
+    When ``job_ids`` is provided, only those jobs are
     processed regardless of their current status, which lets the dashboard
     generate greetings for pending-confirmation jobs without sending them.
     ``db_path`` lets web callers pin the runtime database; without it the
@@ -757,7 +762,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
     error = greeting_config_error(config)
     if error:
         config["_workbench_greeting_report"] = {
-            "generated_count": 0, "skipped_existing": 0, "failed_count": 0, "pause_reason": error,
+            "generated_count": 0, "fallback_count": 0, "skipped_existing": 0, "failed_count": 0, "pause_reason": error,
         }
         _notify(config, error, error=True)
         return 0
@@ -806,6 +811,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
     config["_workbench_greeting_report"] = {
         "requested_count": requested_count,
         "generated_count": 0,
+        "fallback_count": 0,
         "skipped_existing": len(existing_jobs),
         "failed_count": 0,
         "conflict_ids": conflict_ids,
@@ -839,6 +845,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
         return 0
 
     resume_summary = _get_resume_summary(config) if ai_enabled else ""
+    no_resume_fallback = False
     if ai_enabled and not resume_summary:
         # v34：无简历不再阻断——按用户要求自动无感降级：本轮直接按固定
         # 招呼语走（ai_enabled 就地关掉，后面循环走固定文案、不调 AI、
@@ -846,6 +853,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
         # 说明智能定制没生效、上传简历后可恢复（不静默：用户能在通知
         # 里看到为什么这轮没走智能定制）。
         _notify(config, "未读到简历，本轮招呼语改用固定招呼语；上传简历后可恢复智能定制。")
+        no_resume_fallback = True
         ai_enabled = False
     graduation_context = _parse_graduation_context(resume_summary)
     if graduation_context:
@@ -871,6 +879,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
     ]
 
     count = 0
+    fallback_count = 0
     failed = 0
     pause_reason = ""
     stop_event = config.get("_workbench_stop_event")
@@ -919,6 +928,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                     )
                     progress.update(task, advance=1, description=f"生成招呼语 ({index}/{len(jobs)})")
                     continue
+                fell_back = False
                 try:
                     greeting = (
                         _generate_with_token_retry(job, resume_summary, config, "", recent_openings)
@@ -935,6 +945,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                             f"{job['company']}｜{job['title']} 的{get_ai_service_label(config)}调用失败（{exc.user_message}），已改用固定招呼语。",
                         )
                         greeting = fixed_greeting
+                        fell_back = True
                     else:
                         pause_reason = str(exc)
                         break
@@ -945,6 +956,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                         f"{job['company']}｜{job['title']} 的{get_ai_service_label(config)}未返回完整招呼语，已改用固定招呼语。",
                     )
                     greeting = fixed_greeting
+                    fell_back = True
 
                 original_issues = []
                 if greeting and ai_enabled:
@@ -979,6 +991,17 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                         break
                     continue
 
+                # v62：文案来源写进库里（greeting_source），回落文案不再
+                # 冒充 AI 生成：generated_count 只计 AI 出的，固定/回落
+                # 文案单计 fallback_count，前端按来源打 AI/固定/回落标记。
+                if no_resume_fallback:
+                    greeting_source = "no_resume"
+                elif fell_back:
+                    greeting_source = "fixed_fallback"
+                elif ai_enabled:
+                    greeting_source = "ai"
+                else:
+                    greeting_source = "fixed"
                 saved = save_generated_greeting_preview(
                     db,
                     job["id"],
@@ -989,6 +1012,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                     selection="generated",
                     expected_greeting=str(job.get("greeting") or ""),
                     expected_status=str(job.get("status") or "approved"),
+                    greeting_source=greeting_source,
                 )
                 if not saved:
                     config["_workbench_greeting_report"].setdefault("conflict_ids", []).append(str(job["id"]))
@@ -1002,7 +1026,12 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
                 opening = _opening_signature(greeting)
                 if opening:
                     recent_openings.append(opening)
-                count += 1
+                if greeting_source == "ai":
+                    count += 1
+                else:
+                    # 非 AI 文案（开关关着的固定文案 / AI 失败回落 / 无简历
+                    # 回落）：照常可发，但不计入“AI 已生成”。
+                    fallback_count += 1
                 _report_job_progress(job, index)
                 progress.update(task, advance=1, description=f"生成招呼语 ({index}/{len(jobs)})")
 
@@ -1011,7 +1040,7 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
 
     db.close()
     if pause_reason:
-        remaining = max(len(jobs) - count, 0)
+        remaining = max(len(jobs) - count - fallback_count, 0)
         _notify(
             config,
             f"招呼语生成已安全暂停：{pause_reason}。已生成内容已保存，剩余 {remaining} 个岗位下次运行会继续处理。",
@@ -1021,9 +1050,12 @@ def generate_greetings(config: dict, job_ids: list[str] | None = None, db_path=N
         _notify(config, f"本轮有 {failed} 个岗位未生成招呼语并保留为待处理，可稍后重试。")
     config["_workbench_greeting_report"].update({
         "generated_count": count,
+        "fallback_count": fallback_count,
         "failed_count": failed,
     })
     if pause_reason:
         # 服务级故障（鉴权/额度/限流等）必须显性上报，供后台任务据此区分 completed/failed。
         config["_workbench_greeting_report"]["pause_reason"] = pause_reason
-    return count
+    # 返回本轮已备好的总数（AI + 固定/回落）；AI 只计多少看 report 的
+    # generated_count，不要把返回值当成“AI 生成了几个”。
+    return count + fallback_count

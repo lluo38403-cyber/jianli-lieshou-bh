@@ -57,7 +57,7 @@ export function AppliedJobsPanel({ onCheckReplies }: { onCheckReplies?: () => Pr
   const [checkingReplies, setCheckingReplies] = useState(false)
   // 按最近一次动态（投递 / 回复 / 跟进的最近动作）排，2 秒一轮：
   // 刚投出的岗位从找工作页消失后，最多 2 秒就会出现在这里。
-  const { items, total, allTotal, cityOptions, loading, error, refresh } = useJobSearch(
+  const { items, total, allTotal, sentToday, cityOptions, loading, error, refresh } = useJobSearch(
     filters, page, pageSize, 'updated_at', 'desc',
     { appliedOnly: true, pollIntervalMs: 2000 },
   )
@@ -84,11 +84,12 @@ export function AppliedJobsPanel({ onCheckReplies }: { onCheckReplies?: () => Pr
           <h3 className="text-lg font-black">已投出的岗位</h3>
           <p className="mt-1 text-xs leading-5 text-muted">
             投出去的岗位都搬到这儿了，找工作页里不再出现。按公司、职位、平台、状态筛；
-            时间筛的是找到岗位的时间，列表按最近一次动态（投递、回复、跟进）排。
+            时间筛的是投出时间（不是找到岗位的时间），列表按最近一次动态（投递、回复、跟进）排。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-full bg-secondary px-3 py-2 text-xs font-black text-primary">一共 {allTotal} 个已投出</span>
+          <span className="rounded-full bg-secondary px-3 py-2 text-xs font-black text-primary">今日已投出 {sentToday} 个</span>
           {onCheckReplies && (
             <Button size="sm" variant="secondary" onClick={() => void handleCheckReplies()} disabled={checkingReplies}>
               <RefreshCw className={cn('mr-1 h-3.5 w-3.5', checkingReplies && 'animate-spin')} />
@@ -109,6 +110,7 @@ export function AppliedJobsPanel({ onCheckReplies }: { onCheckReplies?: () => Pr
           invalidSalary={hasInvalidSalaryRange(filters)}
           showStatus
           showSource
+          sentDateMode
           cityOptions={cityOptions}
           compact
           statusOptions={APPLIED_STATUS_OPTIONS}
@@ -169,7 +171,7 @@ export function AppliedJobsPanel({ onCheckReplies }: { onCheckReplies?: () => Pr
                   <div className="rounded-2xl border border-card-border bg-surface p-3">
                     <p className="mb-1 text-xs font-black text-primary">为什么给这个分</p>
                     <p className="line-clamp-6 whitespace-pre-wrap leading-6 text-muted">{job.score_reason || '无'}</p>
-                    <p className="mt-2 text-xs text-muted">找到时间 {shortTime(job.created_at)} · 最近动态 {shortTime(job.last_activity_at || job.updated_at || job.created_at)}</p>
+                    <p className="mt-2 text-xs text-muted">投出时间 {shortTime(job.sent_at || '')} · 找到时间 {shortTime(job.created_at)} · 最近动态 {shortTime(job.last_activity_at || job.updated_at || job.created_at)}</p>
                   </div>
                 </div>
               )}

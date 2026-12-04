@@ -1799,7 +1799,7 @@ class WebApiRouteTests(unittest.TestCase):
                 "/api/jobs/search?min_score=not-a-number",
                 "/api/jobs/search?salary_min=14&salary_max=7",
                 "/api/jobs/search?limit=0",
-                "/api/jobs/search?created_within=30d",
+                "/api/jobs/search?created_within=90d",
             ]
 
             for path in paths:
@@ -3204,7 +3204,7 @@ class WebApiRouteTests(unittest.TestCase):
         # Assert
         self.assertIn("招呼语发送结果：成功 1，失败 1，待下次发送 1（共 3）", task.logs)
         self.assertIn("1 个岗位发送失败已单独记录，继续后续流程", task.logs)
-        self.assertIn("1 个岗位因今日发送额度未执行，已保留在“待发送招呼语”", task.logs)
+        self.assertIn("其中 1 个因今日发送额度未执行（全局上限截掉 1 个），已保留在“待发送招呼语”", task.logs)
         self.assertEqual(task.stop_reason, "daily_limit")
         self.assertEqual(task.metrics["send_success"], 1)
         self.assertEqual(task.metrics["send_deferred"], 1)
@@ -3226,7 +3226,7 @@ class WebApiRouteTests(unittest.TestCase):
              patch("bosshunter.executor.sender.send_greetings", side_effect=fake_send):
             server._execute_deliver(task, config)
 
-        self.assertIn("招呼语准备完成：2/3（新生成 1）", task.logs)
+        self.assertIn("招呼语准备完成：2/3（AI 新生成 1，固定/回落文案 0）", task.logs)
         self.assertTrue(any("1 个岗位未生成招呼语" in message for message in task.logs))
         self.assertFalse(any("2 个岗位未生成招呼语" in message for message in task.logs))
 

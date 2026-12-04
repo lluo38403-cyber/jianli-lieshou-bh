@@ -25,12 +25,25 @@ interface JobFilterBarProps {
   /** 状态筛选项：不传就是全部状态。找工作页只传未投出状态，投递跟进页
    * 只传已投出状态；后端分池会再拦一道，选项与后端不一致也漏不出去。 */
   statusOptions?: Array<{ value: string; label: string }>
+  /** v62：投递跟进页的时间筛是“投出时间”（sent_at），不是“发布时间”；
+   * 传了它，时间下拉的文案与 aria-label 都改成投出时间。找工作页不传，
+   * 仍按采集时间筛。 */
+  sentDateMode?: boolean
 }
 
 const CREATED_WITHIN_LABELS: Record<string, string> = {
   today: '今天发布',
   '3d': '近 3 天发布',
   '7d': '近 7 天发布',
+  '30d': '1 个月内发布',
+}
+
+/** v62：投出时间筛的标签（与上面一一对应，后端按 sent_at 筛）。 */
+const SENT_WITHIN_LABELS: Record<string, string> = {
+  today: '今天投出',
+  '3d': '近 3 天投出',
+  '7d': '近 7 天投出',
+  '30d': '1 个月内投出',
 }
 
 const RECRUITMENT_TYPE_LABELS: Record<string, string> = {
@@ -52,8 +65,11 @@ export function JobFilterBar({
   compact = false,
   collapsible = false,
   statusOptions = Object.entries(STATUS_LABELS).map(([value, label]) => ({ value, label })),
+  sentDateMode = false,
 }: JobFilterBarProps) {
   const controlClass = cn('min-w-0', compact && 'h-7 px-2 text-xs')
+  const timeLabels = sentDateMode ? SENT_WITHIN_LABELS : CREATED_WITHIN_LABELS
+  const timeAriaLabel = sentDateMode ? '什么时候投出的' : '什么时候发布的'
   const update = (key: keyof JobFilters, value: string) => onChange({ ...filters, [key]: value })
   const updateMulti = (key: keyof JobFilters, value: string[]) => onChange({ ...filters, [key]: value })
   const [expanded, setExpanded] = useState(false)
@@ -63,7 +79,7 @@ export function JobFilterBar({
   if (filters.createdWithin) {
     advancedChips.push({
       key: 'createdWithin',
-      label: CREATED_WITHIN_LABELS[filters.createdWithin] || filters.createdWithin,
+      label: timeLabels[filters.createdWithin] || filters.createdWithin,
       clear: () => update('createdWithin', ''),
     })
   }
@@ -165,11 +181,12 @@ export function JobFilterBar({
         <div className={cn('filter-collapse', expanded && 'open')}>
           <div className="min-h-0 overflow-hidden">
             <div className="grid grid-cols-1 gap-2 pt-2 sm:grid-cols-2 xl:grid-cols-4">
-              <Select className={controlClass} value={filters.createdWithin} onChange={event => update('createdWithin', event.target.value)} aria-label="什么时候发布的">
-                <option value="">什么时候发布的：全部</option>
+              <Select className={controlClass} value={filters.createdWithin} onChange={event => update('createdWithin', event.target.value)} aria-label={timeAriaLabel}>
+                <option value="">{timeAriaLabel}：全部</option>
                 <option value="today">今天</option>
                 <option value="3d">近 3 天</option>
                 <option value="7d">近 7 天</option>
+                <option value="30d">1 个月内</option>
               </Select>
               <Input
                 type="number"
@@ -222,11 +239,12 @@ export function JobFilterBar({
             aria-label="关键词"
           />
         </label>
-        <Select className={controlClass} value={filters.createdWithin} onChange={event => update('createdWithin', event.target.value)} aria-label="什么时候发布的">
-          <option value="">什么时候发布的：全部</option>
+        <Select className={controlClass} value={filters.createdWithin} onChange={event => update('createdWithin', event.target.value)} aria-label={timeAriaLabel}>
+          <option value="">{timeAriaLabel}：全部</option>
           <option value="today">今天</option>
           <option value="3d">近 3 天</option>
           <option value="7d">近 7 天</option>
+          <option value="30d">1 个月内</option>
         </Select>
         <Select className={controlClass} value={filters.minScore} onChange={event => update('minScore', event.target.value)} aria-label="最低分">
           <option value="">最低分：不限</option>

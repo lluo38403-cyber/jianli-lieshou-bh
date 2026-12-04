@@ -40,6 +40,11 @@ interface Job {
   greeting_selection?: 'legacy' | 'generated' | 'pending' | 'auto_optimized' | 'original' | 'optimized' | 'edited' | string
   greeting_activity?: 'generating' | 'sending' | 'editing' | null
   greeting_reviewed_at?: string | null
+  /** v62：招呼语文案的来源（ai | fixed | fixed_fallback | no_resume），
+   * 后端写库；列表据此打 AI/固定/回落标记。 */
+  greeting_source?: 'ai' | 'fixed' | 'fixed_fallback' | 'no_resume' | string | null
+  /** v62：真实投出时间（后端 jobs.sent_at）；投递跟进页的时间筛按它算。 */
+  sent_at?: string | null
   status: string
   hr_name: string
   hr_title: string

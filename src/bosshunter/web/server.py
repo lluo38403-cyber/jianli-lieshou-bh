@@ -71,6 +71,8 @@ from bosshunter.db import (
 	add_history,
 	breaker_suspended_platforms,
 	clear_platform_safety_lock,
+	count_bot_sent_today,
+	count_bot_sent_today_by_platform,
 	count_sent_today,
 	count_sent_today_by_platform,
 	count_unresolved_monitor_items,
@@ -1292,6 +1294,12 @@ def _deliver_paused_reason(report: dict, suspended_platforms: list[str]) -> str:
 		labels = {"boss": "BOSS 直聘", "zhilian": "智联招聘", "51job": "前程无忧", "liepin": "猎聘"}
 		names = "、".join(labels.get(platform, platform) for platform in suspended_platforms)
 		return f"{names}连续失败触发了熔断，今天不再投，明天自动恢复"
+	# v62：额度截掉（daily_limit / daily_platform_limit）不再拼单一原因——
+	# 那是“等下次”里的额度那一行单独报的数；残差桶（同公司跳过、熔断
+	# 跳过、activity_guard 抢占失败、循环中途未轮到……）更不能只给一个
+	# 原因。返回 ""，调用方只报“本轮未执行 N 个”，原因看各自分解行。
+	if str(report.get("stop_reason") or "") in {"daily_limit", "daily_platform_limit"}:
+		return ""
 	return {
 		"stopped": "任务已停下",
 		"captcha": "触发了验证码",
@@ -1574,8 +1582,20 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		generated_count = generate_greetings(config, db_path=DATA_DIR / "bosshunter.db")
 		greeting_report = config.get("_workbench_greeting_report", {})
 		skipped_existing = int(greeting_report.get("skipped_existing", 0) or 0)
+		# v62：generate_greetings 返回的是本轮已备好的总数（AI + 固定/
+		# 回落），ready 直接加保留数就行，别再加一次 fallback；AI 只
+		# 计多少看 report 的 generated_count。旧式调用方/stub 没写
+		# report 拆分时，返回值就是本轮新备好的数，按旧口径全算 AI。
+		if "generated_count" in greeting_report or "fallback_count" in greeting_report:
+			ai_generated = int(greeting_report.get("generated_count", 0) or 0)
+			fallback_count = int(greeting_report.get("fallback_count", 0) or 0)
+		else:
+			ai_generated = generated_count
+			fallback_count = 0
 		ready_count = generated_count + skipped_existing
-		_log(task, f"招呼语准备完成：{ready_count}/{len(selected_job_ids) or ready_count}（新生成 {generated_count}）")
+		_log(task, f"招呼语准备完成：{ready_count}/{len(selected_job_ids) or ready_count}（AI 新生成 {ai_generated}，固定/回落文案 {fallback_count}）")
+		if fallback_count:
+			_log(task, f"其中 {fallback_count} 个岗位的招呼语是固定/回落文案（AI 没生成出来），不是 AI 定制；中转或简历配好后可重新生成。")
 		if task.stop_requested.is_set():
 			return
 		if selected_job_ids and ready_count < len(selected_job_ids):
@@ -1606,7 +1626,18 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		int(report.get("quota_deferred_count", 0) or 0),
 		deferred_count,
 	)
-	paused_count = max(deferred_count - quota_deferred_count, 0)
+	quota_deferred_global = int(report.get("quota_deferred_global", 0) or 0)
+	quota_deferred_platform = int(report.get("quota_deferred_platform", 0) or 0)
+	if quota_deferred_count and not quota_deferred_global and not quota_deferred_platform:
+		# 旧式 report 没写全局/单平台拆分：按 stop_reason 归到对应一栏。
+		if report.get("stop_reason") == "daily_platform_limit":
+			quota_deferred_platform = quota_deferred_count
+		else:
+			quota_deferred_global = quota_deferred_count
+	not_attempted_count = int(report.get("not_attempted_count", 0) or 0)
+	# v62：paused_count 不再是残差桶——额度截掉的、循环中途未轮到的都
+	# 各自单列，剩下的才是其他原因（同公司跳过、熔断跳过等）未执行的。
+	paused_count = max(deferred_count - quota_deferred_count - not_attempted_count, 0)
 	task.metrics.update({
 		"send_requested": int(report.get("requested_count", len(selected_job_ids)) or 0),
 		"send_success": int(report.get("sent_count", sent_count) or 0),
@@ -1619,6 +1650,14 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 		"send_same_company_skipped": int(report.get("same_company_skipped", 0) or 0),
 		"send_daily_limit": int(report.get("daily_limit", 0) or 0),
 		"send_remaining_quota": int(report.get("remaining_quota", 0) or 0),
+		# v62：卡片不再只留一个残差数——额度（全局/单平台分别）、未轮到、
+		# 其他原因各一栏，前端按这三栏展示。
+		"send_quota_deferred_global": quota_deferred_global,
+		"send_quota_deferred_platform": quota_deferred_platform,
+		"send_quota_platform": str(report.get("quota_platform") or ""),
+		"send_platform_limit": int(report.get("quota_platform_limit", 0) or 0),
+		"send_not_attempted": not_attempted_count,
+		"send_other_deferred": paused_count,
 	})
 	total_count = len(selected_job_ids) or sent_count + failed_count + deferred_count
 	_log(
@@ -1632,7 +1671,14 @@ def _execute_deliver_batch(task: WorkbenchTask, config: dict) -> None:
 	if same_company_skipped:
 		_log(task, f"{same_company_skipped} 个岗位因这家公司已投过其他岗位而跳过")
 	if quota_deferred_count:
-		_log(task, f"{quota_deferred_count} 个岗位因今日发送额度未执行，已保留在“待发送招呼语”")
+		platform_labels = {"boss": "BOSS 直聘", "zhilian": "智联招聘", "51job": "前程无忧", "liepin": "猎聘"}
+		platform_part = ""
+		if quota_deferred_platform:
+			platform_name = platform_labels.get(str(report.get("quota_platform") or ""), str(report.get("quota_platform") or "单平台"))
+			platform_part = f"，其中单平台上限（{platform_name} {int(report.get("quota_platform_limit", 0) or 0)} 个/天）截掉 {quota_deferred_platform} 个"
+		_log(task, f"其中 {quota_deferred_count} 个因今日发送额度未执行（全局上限截掉 {quota_deferred_global} 个{platform_part}），已保留在“待发送招呼语”")
+	if not_attempted_count:
+		_log(task, f"其中 {not_attempted_count} 个岗位循环中途停下、还没轮到，已保留在“待发送招呼语”")
 	if paused_count:
 		# v56 图10-11：本轮没投出去不能只写“未执行”不写原因——任务卡片
 		# 只展示最后一条日志，原因必须写进这一行。熔断是最常见的原因
@@ -1704,9 +1750,18 @@ def _execute_greet(task: WorkbenchTask, config: dict) -> None:
 	preserved_count = int(report.get("skipped_existing", 0) or 0)
 	failed_count = int(report.get("failed_count", 0) or 0)
 	pause_reason = str(report.get("pause_reason") or "")
+	# v62：AI 只计多少看 report，返回值是已备好总数（含回落文案）。
+	# 旧式调用方/stub 没写 report 拆分时，返回值全算 AI 新生成。
+	if "generated_count" in report or "fallback_count" in report:
+		greet_ai = int(report.get("generated_count", 0) or 0)
+		greet_fallback = int(report.get("fallback_count", 0) or 0)
+	else:
+		greet_ai = generated_count
+		greet_fallback = 0
 	greet_metrics = {
 		"greet_requested": len(selected_job_ids),
-		"greet_generated": int(generated_count),
+		"greet_generated": greet_ai,
+		"greet_fallback": greet_fallback,
 		"greet_preserved": preserved_count,
 		"greet_failed": failed_count,
 		"greet_conflicts": len(conflict_ids),
@@ -1720,8 +1775,9 @@ def _execute_greet(task: WorkbenchTask, config: dict) -> None:
 		task.progress["conflict_ids"] = conflict_ids
 	_log(
 		task,
-		"招呼语生成结果：新生成 {generated}，保留现有 {preserved}，失败 {failed}{conflicts}".format(
-			generated=int(generated_count),
+		"招呼语生成结果：AI 新生成 {generated}，固定/回落文案 {fallback}，保留现有 {preserved}，失败 {failed}{conflicts}".format(
+			generated=greet_ai,
+			fallback=greet_fallback,
 			preserved=preserved_count,
 			failed=failed_count,
 			conflicts=f"，状态冲突 {len(conflict_ids)}（岗位状态已变更，招呼语未保存）" if conflict_ids else "",
@@ -2497,7 +2553,7 @@ def _parse_job_search_params() -> dict:
 	if salary_min is not None and salary_max is not None and salary_min > salary_max:
 		raise ValueError("最低薪资不能高于最高薪资")
 	created_within = request.params.get("created_within", "").strip()
-	if created_within and created_within not in {"today", "3d", "7d"}:
+	if created_within and created_within not in {"today", "3d", "7d", "30d"}:
 		raise ValueError("created_within 参数无效")
 	recruitment_types = _query_values("recruitment_type")
 	if any(value not in {"campus", "experienced", "unknown"} for value in recruitment_types):
@@ -2598,12 +2654,17 @@ def _matching_job_rows(db, search_params: dict, blocked_companies: list) -> list
 				params.append(f"%{value}%")
 		conditions.append(f"({' OR '.join(education_conditions)})")
 	created_within = search_params["created_within"]
+	# v62：已投出池（applied_only=1）的时间筛是“投出时间”（sent_at，
+	# 真实投递动作的时间，不是采集入库的 created_at）；找工作页仍筛
+	# 采集时间。3d/7d/30d 一律“当天 0 点往前推 N 天”（本地自然日），
+	# 与前端 jobFilters 同一口径；不要用 last_activity_at / updated_at
+	# 冒充投出时间。
+	time_column = "sent_at" if search_params["applied_only"] else "created_at"
 	if created_within == "today":
-		conditions.append("created_at >= datetime('now', 'localtime', 'start of day', 'utc')")
-	elif created_within == "3d":
-		conditions.append("created_at >= datetime('now', '-3 days')")
-	elif created_within == "7d":
-		conditions.append("created_at >= datetime('now', '-7 days')")
+		conditions.append(f"{time_column} >= datetime('now', 'localtime', 'start of day', 'utc')")
+	elif created_within in {"3d", "7d", "30d"}:
+		days = {"3d": 3, "7d": 7, "30d": 30}[created_within]
+		conditions.append(f"{time_column} >= datetime('now', 'localtime', 'start of day', '-{days} days', 'utc')")
 	if conditions:
 		query += " WHERE " + " AND ".join(conditions)
 	sort_expressions = {
@@ -2695,6 +2756,10 @@ def api_job_search():
 			"items": [_serialize_job(row, config=config) for row in rows[offset:offset + limit]],
 			"total": total,
 			"all_total": all_total,
+			# v62：今日已投出（本地自然日、去重、手动标记计入），直接复用
+			# count_sent_today；funnel_today["发送"]是“今天采集到且目前已投出”，
+			# 口径是错的，绝不能用它。all_total 保持原样（未过滤总数）。
+			"sent_today": count_sent_today(db),
 			"city_options": city_options,
 			"limit": limit,
 			"offset": offset,
@@ -2887,7 +2952,9 @@ def api_workbench():
 
 		risk_profile = resolve_risk_profile(config.get("throttle", {}))
 		daily_limit = int(risk_profile["daily_cap"]) if risk_profile["daily_cap_enabled"] else 0
-		today_sent = count_sent_today(db)
+		# v62: 额度按机器人自己投出的算——手动标记是真实投递（展示口径），
+		# 但不占机器人额度（test_web_api_routes: manual-sent 不占 BOSS 额度）。
+		today_sent = count_bot_sent_today(db)
 		per_platform_limits = config.get("throttle", {}).get("daily_limit_per_platform") or {}
 		per_platform_quota = {}
 		for platform in ("boss", "zhilian", "51job", "liepin"):
@@ -2895,7 +2962,7 @@ def api_workbench():
 				limit = max(1, int(per_platform_limits.get(platform, 80)))
 			except (TypeError, ValueError):
 				limit = 80
-			sent = count_sent_today_by_platform(db, platform)
+			sent = count_bot_sent_today_by_platform(db, platform)
 			per_platform_quota[platform] = {
 				"limit": limit,
 				"sent": sent,
@@ -4137,6 +4204,45 @@ def _greeting_edit_blocked_response(job_id):
 		"error": f"这条招呼语{label}，请稍后重试；其他岗位仍可选择和编辑",
 		"code": "greeting_edit_busy",
 	}, 409)
+
+
+@app.route("/api/workbench/greetings/regenerate-existing", method="POST")
+def api_workbench_regenerate_existing_greetings():
+	"""Regenerate greetings for jobs that already have greeting text.
+
+	v62：智能打招呼开关从关→开时，已有文案的岗位默认仍跳过（不自动
+	覆盖）；用户点“为已有文案的岗位重新生成”才走这里。只挑已有文案、
+	未人工确认（greeting_reviewed_at IS NULL）、状态允许生成的岗位，
+	人工确认过的（original/optimized/edited + reviewed_at）一律不碰；
+	走现成的 _workbench_regenerate 路径（regenerate=True）。
+	"""
+	try:
+		from bosshunter.ai.greeter import greeting_config_error
+		if error := greeting_config_error(load_config(CONFIG_PATH)):
+			return _json_response({"error": error}, 400)
+		with job_mutation_lock:
+			db = _get_web_db()
+			try:
+				placeholders = ", ".join("?" for _ in GREETING_ALLOWED_STATUSES)
+				rows = db.execute(
+					f"SELECT id FROM jobs WHERE deleted_at IS NULL AND status IN ({placeholders}) "
+					"AND greeting IS NOT NULL AND TRIM(greeting) <> '' AND greeting_reviewed_at IS NULL",
+					sorted(GREETING_ALLOWED_STATUSES),
+				).fetchall()
+			finally:
+				db.close()
+		job_ids = [str(row["id"]) for row in rows]
+		if not job_ids:
+			return _json_response({"error": "没有已有文案、可重新生成的岗位（人工确认过的文案不会动）"}, 400)
+		task = task_runner.start("greet", _task_config({
+			"_workbench_job_ids": job_ids,
+			"_workbench_regenerate": True,
+		}))
+		return _json_response({"success": True, "task": task, "count": len(job_ids)})
+	except TaskAlreadyRunningError as e:
+		return _json_response({"error": str(e)}, 409)
+	except Exception as e:
+		return _json_response({"error": str(e)}, 500)
 
 
 @app.route("/api/jobs/<job_id>/greeting", method="POST")
