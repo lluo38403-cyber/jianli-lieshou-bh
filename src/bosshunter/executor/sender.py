@@ -559,7 +559,7 @@ def _chat_target_matches_job(target_id: str, job: dict) -> bool:
 _CHAT_NAVIGATION_TIMEOUT_SECONDS = 180.0
 _CHAT_NAVIGATION_TIMEOUT_DETAIL = (
     "聊天页超过 3 分钟一直打不开，已停下这次投递；"
-    "可能是网络不稳定或 VPN/代理在干扰，检查网络后可以重新投递"
+    "可能是网络不稳定或代理在干扰，检查网络后可以重新投递"
 )
 # v61：工作浏览器在任务进行中被关掉（用户关了窗口，或 Chrome 自己
 # 退了）——不再重拉，任务干净停下。

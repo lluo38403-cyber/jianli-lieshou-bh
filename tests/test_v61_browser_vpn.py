@@ -309,7 +309,9 @@ class WaitForChatPageTests(unittest.TestCase):
         result = self._call(attempts=20, log=logs.append, deadline=0.0)
         self.assertEqual(result["error"], "chat_navigation_timeout")
         self.assertIn("3 分钟", result["history_detail"])
-        self.assertIn("VPN", result["history_detail"])
+        self.assertIn("网络", result["history_detail"])
+        self.assertIn("代理", result["history_detail"])
+        self.assertNotIn("VPN", result["history_detail"])
         self.assertTrue(result["skip_backoff"])
         self.assertTrue(any("3 分钟" in line for line in logs))
 

@@ -88,10 +88,12 @@ describe('v61: browser closed / chat page timeout', () => {
     expect(got.tone).toBe('expected')
   })
 
-  it('formatStopReason explains chat_navigation_timeout and points at VPN', () => {
+  it('formatStopReason explains chat_navigation_timeout and points at network or proxy', () => {
     const got = formatStopReason('chat_navigation_timeout')
     expect(got.text).toContain('聊天页一直打不开')
-    expect(got.text).toContain('VPN')
+    expect(got.text).toContain('网络')
+    expect(got.text).toContain('代理')
+    expect(got.text).not.toContain('VPN')
     expect(got.tone).toBe('error')
   })
 
