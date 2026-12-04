@@ -31,6 +31,8 @@ const KNOWN_REASONS: Record<string, { text: string; tone: StopReasonTone }> = {
   login_required: { text: '需要先登录招聘平台账号', tone: 'error' },
   no_valid_city: { text: '城市没识别出来，请检查城市设置', tone: 'error' },
   search_page_not_advanced: { text: '搜索页没有翻页成功', tone: 'error' },
+  browser_closed: { text: '工作浏览器已被关闭，任务已停下；重新开始任务会再打开浏览器', tone: 'expected' },
+  chat_navigation_timeout: { text: '聊天页一直打不开，已停下这次投递；可能是网络不稳定或 VPN/代理干扰，请检查网络后重试', tone: 'error' },
 }
 
 /** 预期停止的中文文案（已是中文的停因照原文显示，样式按这份归类）。 */
@@ -95,6 +97,10 @@ export interface FormattedJobError {
 export function formatJobError(error: string | undefined | null): FormattedJobError {
   const raw = (error ?? '').trim()
   if (!raw) return { inline: '', raw: null }
+  // v61：认得的原因码先给中文（和 formatStopReason 同一份映射），
+  // 岗位“没发出去的原因”行内也只放中文。
+  const known = KNOWN_REASONS[raw]
+  if (known) return { inline: known.text, raw: null }
   if (HAS_CJK.test(raw)) return { inline: raw, raw: null }
   return { inline: '原因见任务日志', raw }
 }

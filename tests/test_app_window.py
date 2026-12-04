@@ -62,6 +62,7 @@ class LaunchAppWindowTests(unittest.TestCase):
         self.assertEqual(argv, [
             "C:/Chrome/chrome.exe",
             "--lang=zh-CN",
+            "--no-proxy-server",
             f"--user-data-dir={profile}",
             "--remote-debugging-port=9222",
             "--app=http://127.0.0.1:8686",
@@ -135,28 +136,32 @@ class CloseAppWindowTests(unittest.TestCase):
 
 
 class ServiceAliveTests(unittest.TestCase):
-    @patch("bosshunter.app_window.urllib.request.urlopen")
-    def test_alive_when_health_reports_our_version(self, urlopen):
+    # v61：本地健康检查走 build_opener(ProxyHandler({}))，不走系统代理；
+    # 断言 opener 配的是空代理。
+    @patch("bosshunter.app_window.urllib.request.build_opener")
+    def test_alive_when_health_reports_our_version(self, build_opener):
         resp = Mock()
         resp.__enter__ = Mock(return_value=resp)
         resp.__exit__ = Mock(return_value=False)
         resp.read.return_value = b'{"status": "ok", "version": "1.1.5"}'
-        urlopen.return_value = resp
+        build_opener.return_value.open.return_value = resp
 
         self.assertTrue(app_window.is_our_service_alive("127.0.0.1", 8686))
+        self.assertEqual(build_opener.call_args.args[0].proxies, {})
 
-    @patch("bosshunter.app_window.urllib.request.urlopen")
-    def test_not_alive_when_health_is_not_ours(self, urlopen):
+    @patch("bosshunter.app_window.urllib.request.build_opener")
+    def test_not_alive_when_health_is_not_ours(self, build_opener):
         resp = Mock()
         resp.__enter__ = Mock(return_value=resp)
         resp.__exit__ = Mock(return_value=False)
         resp.read.return_value = b'{"status": "ok"}'
-        urlopen.return_value = resp
+        build_opener.return_value.open.return_value = resp
 
         self.assertFalse(app_window.is_our_service_alive("127.0.0.1", 8686))
 
-    @patch("bosshunter.app_window.urllib.request.urlopen", side_effect=OSError("没人听"))
-    def test_not_alive_when_port_is_closed(self, _urlopen):
+    @patch("bosshunter.app_window.urllib.request.build_opener")
+    def test_not_alive_when_port_is_closed(self, build_opener):
+        build_opener.return_value.open.side_effect = OSError("没人听")
         self.assertFalse(app_window.is_our_service_alive("127.0.0.1", 8686))
 
 
@@ -392,7 +397,7 @@ class LaunchSplashWindowTests(unittest.TestCase):
         )
         self.assertIs(result, proc)
         argv = popen.call_args.args[0]
-        self.assertEqual(argv, ["C:/Chrome/chrome.exe", "--lang=zh-CN", "--app=http://127.0.0.1:46595/"])
+        self.assertEqual(argv, ["C:/Chrome/chrome.exe", "--lang=zh-CN", "--no-proxy-server", "--app=http://127.0.0.1:46595/"])
         # 窗口开的是启动页，watch 盯的还是面板地址。
         self.assertEqual(app_window.get_app_window_url(), "http://127.0.0.1:8686")
         self.assertEqual(app_window.get_app_window_splash_url(), "http://127.0.0.1:46595/")

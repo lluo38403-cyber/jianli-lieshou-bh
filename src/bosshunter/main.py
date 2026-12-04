@@ -100,6 +100,15 @@ def cli(ctx: click.Context, config_path: str | None) -> None:
         path = base_dir / "config.yaml"
     ctx.obj["base_dir"] = base_dir
     os.chdir(base_dir)
+    # v61：本机回环绝不走代理——用户电脑上的 VPN/代理软件常在环境变量
+    # 里留 HTTP(S)_PROXY，没显式关代理的库会把 127.0.0.1 也送进代理；
+    # 这里只给 NO_PROXY 补上 localhost，不动用户原来的代理设置。
+    try:
+        from bosshunter.browser.runtime import ensure_local_no_proxy
+
+        ensure_local_no_proxy()
+    except Exception:
+        pass
     if path is not None:
         migrate_legacy_credentials(path)
         # v49：存着已泄露旧钥匙的 config.yaml，启动时换成随包的新钥匙。

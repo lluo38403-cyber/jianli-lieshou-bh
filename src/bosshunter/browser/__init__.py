@@ -16,6 +16,7 @@ from bosshunter.browser.runtime import (
     runtime_health,
     runtime_targets,
     set_browser_config,
+    task_browser_gone,
 )
 
 _logger = logging.getLogger(__name__)
@@ -164,6 +165,40 @@ def minimize_work_browser() -> None:
             _client().minimize(str(target_id))
         except Exception:
             continue
+
+
+def close_work_tabs() -> int:
+    """Close all work tabs, keeping the panel window alive (v61).
+
+    任务结束时调：只关工作标签（BOSS/智联/51job/猎聘页、data: 起始
+    页），本机回环标签（面板 127.0.0.1:8686、启动页）一个不动——
+    面板 --app 窗口和工作浏览器是同一个 Chrome 实例（v27），整进
+    程杀掉会连面板一起关掉，只能逐个关工作标签；工作窗口的标签
+    关光了窗口自己就没了，任务栏里不再挂着 BOSS 窗口。验证码等
+    待期间不碰——用户必须看到验证页。只读已启动的 runtime，浏览
+    器没起来就不拉起；直接调 RuntimeClient，不走 _ready()，免得
+    为了关标签反而把浏览器拉出来。
+    """
+    if verification_hold_active():
+        return 0
+    try:
+        targets = runtime_targets() or []
+    except Exception:
+        return 0
+    closed = 0
+    for target in targets:
+        url = str(target.get("url") or "")
+        if "127.0.0.1" in url:
+            continue
+        target_id = target.get("targetId") or target.get("id")
+        if not target_id:
+            continue
+        try:
+            if _client().close_tab(str(target_id)):
+                closed += 1
+        except Exception:
+            continue
+    return closed
 
 
 def apply_browser_visibility(target_id: str) -> None:

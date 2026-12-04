@@ -13,9 +13,11 @@ from uuid import uuid4
 from bosshunter.browser import (
 	activate_work_browser,
 	get_show_browser,
+	close_work_tabs,
 	minimize_work_browser,
 	set_show_browser,
 )
+from bosshunter.browser.runtime import set_task_browser_no_relaunch
 from bosshunter.browser.ownership import browser_execution
 from contextlib import nullcontext
 from copy import deepcopy
@@ -393,6 +395,10 @@ class WorkbenchTaskRunner:
         # 的 greet 任务就是这样被拖死的（mock 在请求返回时就撤了，执行
         # 器 import 必须在那之前完成）。
         if task.mode in {"full", "collect", "monitor", "deliver"}:
+            # v61: 任务进行中用户关了工作浏览器就别再拉起来（见
+            # runtime.set_task_browser_no_relaunch）；结束时在 finally
+            # 里复位。
+            set_task_browser_no_relaunch(True)
             set_show_browser(bool((config.get("ui") or {}).get("show_delivery_browser", False)))
             timer = Timer(0.5, _apply_startup_browser_visibility)
             timer.daemon = True
@@ -429,6 +435,22 @@ class WorkbenchTaskRunner:
             # v59 图3：任务结束把开关全局复位回默认关，免得下个任务
             # 沿用上个任务的开关值。
             if task.mode in {"full", "collect", "monitor", "deliver"}:
+                # v61：开关还关着（后台静默）时，任务结束就把工作
+                # 标签关掉——BOSS 窗口不再留在任务栏；开关开着是
+                # 用户要看，不动。只关工作标签不杀进程：面板
+                # --app 窗口和工作浏览器是同一个 Chrome 实例（v27），杀
+                # 进程会把面板也关掉。已被 force_stop 接管的旧跑
+                # 不动新任务的标签和 flag。关标签失败也不影响
+                # 任务收尾。先读开关值再复位。
+                with self._lock:
+                    current = self._generations.get(task.id) == generation
+                if current:
+                    try:
+                        if not get_show_browser():
+                            close_work_tabs()
+                    except Exception:
+                        pass
+                    set_task_browser_no_relaunch(False)
                 set_show_browser(False)
             with self._lock:
                 timer = self._deadline_timers.pop(task.id, None)

@@ -553,8 +553,10 @@ class JobSelectionTests(unittest.TestCase):
             result = _wait_for_chat_page("target-1", None, attempts=6, log=log)
 
         self.assertEqual(result["error"], "chat_navigation_timeout")
-        self.assertEqual(log.call_count, 1)
-        self.assertIn("第 5 次", log.call_args.args[0])
+        # v61：超时的那一行也会记进任务日志（第 5 次进度 + 停下的原因）。
+        self.assertEqual(log.call_count, 2)
+        self.assertIn("第 5 次", log.call_args_list[0].args[0])
+        self.assertIn("3 分钟", log.call_args_list[1].args[0])
 
     def test_send_greeting_adopts_matching_new_chat_tab_and_closes_old_tab(self):
         job = {

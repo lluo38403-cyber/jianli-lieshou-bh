@@ -1063,8 +1063,11 @@ def _service_reports_version(port: int, expected: str) -> bool:
     import urllib.error
     import urllib.request
 
+    # v61：本机回环不许走代理——urllib 默认读系统代理，VPN 一开
+    # 127.0.0.1 的健康检查就可能被送进代理而失败。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(
+        with opener.open(
             f"http://127.0.0.1:{port}/api/health", timeout=2
         ) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))

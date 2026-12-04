@@ -39,6 +39,68 @@ _MIN_NODE_MAJOR = 22
 # 只认我们拉起的 Chrome：杀之前必须核对命令行含专用配置目录或
 # 调试端口（见 _matches_our_browser_markers），绝不按映像名全局杀。
 _launched_browser: dict[str, Any] | None = None
+# v61：任务进行中用户关了工作浏览器，绝不能再把它拉起来（“关不掉”
+# 就是这么来的：每次 CDP 调用失败都会触发 ensure_runtime 重新拉起）。
+# tasks.py 的任务线程在任务开始时把 _task_no_relaunch 置 True，结束
+# 时复位；_task_browser_was_up 只在任务进行中浏览器曾经连上过时才
+# 为 True——任务第一次拉起浏览器不受影响，去登录等任务外操作也不受
+# 影响（那时 flag 是 False）。
+_task_no_relaunch: bool = False
+_task_browser_was_up: bool = False
+
+
+def set_task_browser_no_relaunch(active: bool) -> None:
+    """Set whether a running task may relaunch the work browser.
+
+    True：任务进行中，浏览器没了就别拉了（任务会干净停下）；False：
+    恢复默认行为（去登录等任务外操作可以拉起）。复位时把 was_up
+    一起清掉，下个任务重新开始记。
+    """
+    global _task_no_relaunch, _task_browser_was_up
+    _task_no_relaunch = bool(active)
+    if not _task_no_relaunch:
+        _task_browser_was_up = False
+
+
+def task_browser_gone() -> bool:
+    """True when a running task's browser was up and is now unreachable.
+
+    只在任务进行中有效：flag 关着（任务外、CLI）时永远 False，不改
+    任何现有行为。runtime_targets 本地调一次 /targets，失败即认为
+    浏览器不在了。
+    """
+    if not _task_no_relaunch or not _task_browser_was_up:
+        return False
+    try:
+        return runtime_targets() is None
+    except Exception:
+        return False
+
+
+def ensure_local_no_proxy() -> None:
+    """Make sure loopback addresses never go through a proxy in this process.
+
+    用户电脑上的 VPN/代理软件常在环境变量里留 HTTP(S)_PROXY；不少
+    库（urllib、requests、websocket-client）默认读环境变量，本机
+    回环（面板 127.0.0.1:8686、CDP 代理 127.0.0.1:3456）一旦被送进
+    代理就连不上或变慢。httpx 的调用点已经全是 trust_env=False，
+    这里是给所有没显式关代理的库兜底：只补 localhost，不动用户原
+    来的代理设置（已有值就追加、不覆盖）。
+    """
+    for name in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(name, "")
+        parts = [part.strip() for part in current.split(",") if part.strip()]
+        lowered = {part.lower() for part in parts}
+        changed = False
+        for host in ("127.0.0.1", "localhost"):
+            if host not in lowered:
+                parts.append(host)
+                lowered.add(host)
+                changed = True
+        if changed:
+            os.environ[name] = ",".join(parts)
+
+
 BROWSER_STATE_FILENAME = "launched-browser.json"
 INSTANCE_FILENAME = ".instance.json"
 
@@ -440,6 +502,13 @@ def _chrome_debug_version(port: int) -> dict[str, Any] | None:
 # 只影响我们自己的专用配置目录实例，不动用户日常用的 Chrome。
 _CHROME_UI_LANG_ARGS = ["--lang=zh-CN"]
 
+# v61：工作浏览器与面板 --app 窗口都不许走系统代理/VPN——用户电脑
+# 上的 VPN（代理模式）会把系统代理指向自己，Chrome 默认继承系统
+# 代理，BOSS 的流量就被截走（变慢、断连、证书被换）；--no-proxy-server
+# 让 Chrome 直连，不认任何系统代理。TUN 模式的 VPN 在网卡层截流，
+# 浏览器参数拦不住它，但代理模式是最常见的干扰来源，先把这条路断掉。
+_CHROME_NO_PROXY_ARGS = ["--no-proxy-server"]
+
 
 def _launch_kwargs() -> dict[str, Any]:
     """Detached-process kwargs shared by the proxy and the browser launch.
@@ -516,6 +585,7 @@ def launch_debuggable_browser(config: dict[str, Any] | None = None, target_url: 
             [
                 executable,
                 *_CHROME_UI_LANG_ARGS,
+                *_CHROME_NO_PROXY_ARGS,
                 f"--remote-debugging-port={port}",
                 f"--user-data-dir={profile_dir}",
                 "--no-first-run",
@@ -1109,8 +1179,11 @@ def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 1
 
 def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None) -> bool:
     """One attempt to bring the local Browser Runtime up."""
+    global _task_browser_was_up
     browser = get_browser_config(config)
     if runtime_targets(browser) is not None:
+        if _task_no_relaunch:
+            _task_browser_was_up = True
         set_browser_config(browser)
         return True
     if browser.get("runtime") != "builtin":
@@ -1149,8 +1222,17 @@ def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: 
     # 没有就直接拉起；不拉时保持原来的等待时长。
     first_wait = min(wait_seconds, 5.0) if wait_seconds > 0 else wait_seconds
     if _wait_for_targets(browser, first_wait):
+        if _task_no_relaunch:
+            _task_browser_was_up = True
         return True
+    if _task_no_relaunch and _task_browser_was_up:
+        # v61：任务进行中浏览器没了（用户关了窗口，或 Chrome 自己退了），
+        # 不要重新拉起——任务会干净停下并告诉用户浏览器已被关闭；去登录
+        # 等任务外操作不受影响（那时 _task_no_relaunch 是 False）。
+        return False
     if launch_debuggable_browser(browser, target_url=target_url):
+        if _task_no_relaunch:
+            _task_browser_was_up = True
         return _wait_for_targets(browser, wait_seconds)
     return False
 
@@ -1174,6 +1256,9 @@ __all__ = [
     "get_data_dir",
     "stop_launched_browser",
     "shutdown_browser_resources",
+    "set_task_browser_no_relaunch",
+    "task_browser_gone",
+    "ensure_local_no_proxy",
     "write_instance_file",
     "clear_instance_file",
     "cleanup_stale_browser_resources",

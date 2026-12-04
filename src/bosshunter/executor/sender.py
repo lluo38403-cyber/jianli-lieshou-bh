@@ -37,6 +37,7 @@ from bosshunter.browser import (
     get_page_targets,
     navigate,
     press_key,
+    task_browser_gone,
     type_text,
     wait_for_load,
 )
@@ -551,6 +552,21 @@ def _chat_target_matches_job(target_id: str, job: dict) -> bool:
     return bool(result.get("success") and result.get("matches"))
 
 
+# v61：等聊天页的墙上时钟上限（秒）——以前只有 20 次尝试，每次
+# evaluate / 标签页扫描都可能耗时几十秒，最坏要等十几分钟还只
+# 报一句“第 N 次…”。超了就停下来并把原因写清楚。两次等聊天页
+# （含兜底重试）共用一个 deadline，调用方传进来。
+_CHAT_NAVIGATION_TIMEOUT_SECONDS = 180.0
+_CHAT_NAVIGATION_TIMEOUT_DETAIL = (
+    "聊天页超过 3 分钟一直打不开，已停下这次投递；"
+    "可能是网络不稳定或 VPN/代理在干扰，检查网络后可以重新投递"
+)
+# v61：工作浏览器在任务进行中被关掉（用户关了窗口，或 Chrome 自己
+# 退了）——不再重拉，任务干净停下。
+BROWSER_CLOSED = "browser_closed"
+BROWSER_CLOSED_DETAIL = "工作浏览器已被关闭，任务已停下；重新开始任务会再打开浏览器"
+
+
 def _wait_for_chat_page(
     target_id: str,
     stop_event,
@@ -558,17 +574,31 @@ def _wait_for_chat_page(
     job: dict | None = None,
     excluded_target_ids: set[str] | None = None,
     log=None,
+    deadline: float | None = None,
 ) -> dict:
     """等聊天页打开；每次浏览器调用后都查停下，免得一次等几十分钟。
 
     浏览器慢的时候，20 次尝试里每次的 evaluate / 标签页扫描都可能
     耗时几十秒，之前只有每轮开头查停下、中间不记日志——面板上看
     就是卡在“等待发送”不动。现在每步都查，5 轮记一条进度。
+    v61：再加墙上时钟上限（默认 180 秒，调用方可以传共用的
+    deadline）——超了就停下来并把原因写清楚，不再默默数到第 20 次。
     """
+    if deadline is None:
+        deadline = time.monotonic() + _CHAT_NAVIGATION_TIMEOUT_SECONDS
     for attempt in range(attempts):
         if _sleep_or_stop(0.5, stop_event):
             close_tab(target_id)
             return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
+        if time.monotonic() >= deadline:
+            if callable(log):
+                log("聊天页 3 分钟一直打不开，已停下这次投递。")
+            return {
+                "success": False,
+                "error": "chat_navigation_timeout",
+                "history_detail": _CHAT_NAVIGATION_TIMEOUT_DETAIL,
+                "skip_backoff": True,
+            }
         # v56 图4：同公司换岗位时 BOSS 会在聊天页弹“已沟通过，是否就
         # 新职位继续沟通？”——每轮都看一眼，有就点“沟通新职位”，会话
         # 切到新岗位后下面的匹配才能通过；没弹窗时这次调用什么都不做。
@@ -586,7 +616,8 @@ def _wait_for_chat_page(
                 close_tab(target_id)
                 return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
         if job is not None:
-            for candidate in get_page_targets():
+            targets = get_page_targets()
+            for candidate in targets:
                 if _stop_requested(stop_event):
                     close_tab(target_id)
                     return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
@@ -605,9 +636,31 @@ def _wait_for_chat_page(
                 if _stop_requested(stop_event):
                     close_tab(target_id)
                     return {"success": False, "error": "stopped", "history_detail": "用户已请求停止", "skip_backoff": True}
+            # v61：认领扫描也没找到能用的聊天标签，自己的标签也不在了
+            # （用户关了窗口/标签，浏览器还活着），或任务进行中浏览器
+            # 整个没了——都别再等了，干净停下。
+            # targets 为空且不是任务中浏览器消失（比如 runtime 一时没应
+            # 答）时不判，继续等，免得一次抖动就停任务。
+            target_ids = {str(t.get("targetId") or "") for t in targets}
+            if target_id not in target_ids and (targets or task_browser_gone()):
+                if callable(log):
+                    log("工作浏览器已被关闭，任务已停下。")
+                return {
+                    "success": False,
+                    "error": BROWSER_CLOSED,
+                    "history_detail": BROWSER_CLOSED_DETAIL,
+                    "skip_backoff": True,
+                }
         if callable(log) and (attempt + 1) % 5 == 0:
             log(f"还在等聊天页打开，第 {attempt + 1} 次…")
-    return {"success": False, "error": "chat_navigation_timeout"}
+    if callable(log):
+        log("聊天页 3 分钟一直打不开，已停下这次投递。")
+    return {
+        "success": False,
+        "error": "chat_navigation_timeout",
+        "history_detail": _CHAT_NAVIGATION_TIMEOUT_DETAIL,
+        "skip_backoff": True,
+    }
 
 
 def _click_chat_button(target_id: str, stop_event, attempts: int = 30) -> dict:
@@ -1091,6 +1144,9 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         return continue_result, target_id
 
     navigation_attempts = int(throttle_config.get("_chat_navigation_attempts", 20))
+    # v61：两次等聊天页（含兜底重试）共用一个墙上时钟上限——以前各 20 次，
+    # 最坏要等两轮十几分钟。
+    chat_deadline = time.monotonic() + _CHAT_NAVIGATION_TIMEOUT_SECONDS
     chat_ready = _wait_for_chat_page(
         target_id,
         stop_event,
@@ -1098,6 +1154,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
         job,
         excluded_target_ids=existing_target_ids,
         log=throttle_config.get("_workbench_log"),
+        deadline=chat_deadline,
     )
     if chat_ready.get("success"):
         target_id = _adopt_chat_target(target_id, chat_ready)
@@ -1133,6 +1190,7 @@ def _send_greeting_once(job: dict, greeting: str, throttle_config: dict) -> tupl
                 job,
                 excluded_target_ids=existing_target_ids,
                 log=throttle_config.get("_workbench_log"),
+                deadline=chat_deadline,
             )
             if chat_ready.get("success"):
                 target_id = _adopt_chat_target(target_id, chat_ready)
@@ -1727,6 +1785,13 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 send_report["stop_reason"] = "stopped"
                 break
 
+            # v61：任务进行中工作浏览器没了（用户关了窗口），不再挨个
+            # 岗位试下去，直接干净停下。
+            if task_browser_gone():
+                console.print("[yellow]工作浏览器已被关闭，任务已停下[/yellow]")
+                send_report["stop_reason"] = BROWSER_CLOSED
+                break
+
             # 暂停关卡：每发一条之前都等一下；暂停时不发下一条，停下随时能停。
             # v52：暂停时改了设置，恢复后按新参数走——档位、每轮个数、
             # 轮休时长都重读；已投进度与轮次计数不动，只换节奏。
@@ -1852,12 +1917,24 @@ def send_greetings(config: dict, force: bool = False, db_path=None) -> int:
                 if result_data.get("error") == "stopped":
                     send_report["stop_reason"] = "stopped"
                     break
+                # v61：等聊天页时发现浏览器已被关闭，干净停下，不再试下一个岗位。
+                if result_data.get("error") == BROWSER_CLOSED:
+                    send_report["stop_reason"] = BROWSER_CLOSED
+                    if callable(workbench_log):
+                        workbench_log("工作浏览器已被关闭，任务已停下。")
+                    break
                 if result_data.get("error") == "no_chat_input" and failed_target_id:
                     console.print("[yellow]    ! 未进入具体聊天会话，重新打开岗位页再试一次[/yellow]")
                     close_tab(failed_target_id)
                     result_data, failed_target_id = _dispatch_send(job, greeting, throttle_config)
                     if result_data.get("error") == "stopped":
                         send_report["stop_reason"] = "stopped"
+                        break
+                    # v61：兜底重试里浏览器也被关了，同样干净停下。
+                    if result_data.get("error") == BROWSER_CLOSED:
+                        send_report["stop_reason"] = BROWSER_CLOSED
+                        if callable(workbench_log):
+                            workbench_log("工作浏览器已被关闭，任务已停下。")
                         break
 
                 # v57 图1：投递中撞上“已沟通过”提示——这家公司已投过别的

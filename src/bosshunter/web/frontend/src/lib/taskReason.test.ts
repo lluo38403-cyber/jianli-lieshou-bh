@@ -80,3 +80,30 @@ describe('formatJobError (v60)', () => {
     expect(formatJobError(undefined)).toEqual({ inline: '', raw: null })
   })
 })
+
+describe('v61: browser closed / chat page timeout', () => {
+  it('formatStopReason explains browser_closed as an expected stop', () => {
+    const got = formatStopReason('browser_closed')
+    expect(got.text).toBe('工作浏览器已被关闭，任务已停下；重新开始任务会再打开浏览器')
+    expect(got.tone).toBe('expected')
+  })
+
+  it('formatStopReason explains chat_navigation_timeout and points at VPN', () => {
+    const got = formatStopReason('chat_navigation_timeout')
+    expect(got.text).toContain('聊天页一直打不开')
+    expect(got.text).toContain('VPN')
+    expect(got.tone).toBe('error')
+  })
+
+  it('formatReasonCode maps both v61 codes to Chinese', () => {
+    expect(formatReasonCode('browser_closed')).toContain('已被关闭')
+    expect(formatReasonCode('chat_navigation_timeout')).toContain('一直打不开')
+  })
+
+  it('formatJobError shows the v61 codes inline instead of “原因见任务日志”', () => {
+    expect(formatJobError('browser_closed').inline).toContain('已被关闭')
+    expect(formatJobError('browser_closed').raw).toBeNull()
+    expect(formatJobError('chat_navigation_timeout').inline).toContain('一直打不开')
+    expect(formatJobError('chat_navigation_timeout').raw).toBeNull()
+  })
+})

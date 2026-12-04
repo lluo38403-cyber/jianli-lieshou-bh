@@ -204,6 +204,12 @@ _SPLASH_WINDOW_TITLE = "简历猎手正在启动"
 # 那边也加了同一参数（哪边先拉起实例，哪边定语言）。
 _CHROME_UI_LANG_ARGS = ["--lang=zh-CN"]
 
+# v61：面板 --app 窗口也不许走系统代理/VPN（同 launch_debuggable_browser
+# 那边的 _CHROME_NO_PROXY_ARGS）：面板地址是本机 127.0.0.1:8686，系统
+# 代理一开就可能被送进 VPN 代理，面板打不开或变慢；--no-proxy-server
+# 让这个 Chrome 实例直连。
+_CHROME_NO_PROXY_ARGS = ["--no-proxy-server"]
+
 # 几何文件路径（run_server 起服务时经 set_window_geometry_path 配成
 # DATA_DIR/window-geometry.json；没配好时不保存、启动也不加参数）。
 _WINDOW_GEOMETRY_PATH = None
@@ -669,6 +675,18 @@ def save_current_window_geometry(path=None, _query_bounds=None) -> bool:
     return save_window_geometry(path, {"x": x, "y": y, "width": width, "height": height})
 
 
+def _open_local_url(req: urllib.request.Request, timeout: float):
+    """Open a loopback URL without any proxy (v61).
+
+    urllib 默认读系统代理（Windows 上还会读注册表里的 Internet 设置）：
+    用户电脑上的 VPN 一开，本机回环（面板 127.0.0.1:8686、Chrome 调试
+    端口）就可能被送进 VPN 代理，连不上或超时。ProxyHandler({}) 就是
+    “直连、不认任何代理”。只用于本机地址，外网请求不走这里。
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def is_our_service_alive(host: str = "127.0.0.1", port: int = 8686, timeout: float = 1.0) -> bool:
     """Return True when our own panel service already answers on host:port.
 
@@ -682,7 +700,7 @@ def is_our_service_alive(host: str = "127.0.0.1", port: int = 8686, timeout: flo
     """
     try:
         req = urllib.request.Request(f"http://{host}:{port}/api/health", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local_url(req, timeout) as resp:
             data = json.load(resp)
     except Exception:
         return False
@@ -989,7 +1007,7 @@ def launch_app_window(
         # 的 Chrome 界面保持中文。v34 起 X 的 beforeunload 通用确认框
         # 已经去掉，这里只留语言作用。放哪里都行（Chrome 参数不认顺序），
         # 插在可执行文件后面、--app 之前，读起来顺。
-        args = [args[0]] + _CHROME_UI_LANG_ARGS + args[1:]
+        args = [args[0]] + _CHROME_UI_LANG_ARGS + _CHROME_NO_PROXY_ARGS + args[1:]
         # v32：窗口尺寸与位置记忆——按上次保存的几何（校验过）或默认
         # 几何给新窗口加 --window-size/--window-position；没有可用工作
         # 区信息（非 Windows）或没拿到几何时不加参数，走 Chrome 默认，
@@ -1111,7 +1129,7 @@ def _list_debug_page_urls(port: int, timeout: float = 1.5) -> list[str] | None:
     """
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{port}/json/list", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open_local_url(req, timeout) as resp:
             data = json.load(resp)
     except Exception:
         return None
