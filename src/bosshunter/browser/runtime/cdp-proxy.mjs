@@ -374,6 +374,20 @@ async function ensureSession(targetId) {
 // 开着的任务根本不走 background=1。所以后台标签不管落在新窗口还
 // 是已有窗口，建完立刻最小化一次、绑完会话再复核一次。任何一步失
 // 败都静默跳过，绝不影响建标签本身。
+// v64：最小化的窗口只调 Target.activateTarget 弹不回来——激活标签
+// 并不恢复窗口状态（开关一关窗口最小化后，开开关、守望每 5 秒调
+// activate 全是空操作，窗口永远不出来）。先按窗口恢复
+// （getWindowForTarget → setWindowBounds windowState 'normal'），
+// 再激活标签；任何一步失败都静默跳过，绝不影响调用方。
+async function restoreTargetWindow(targetId) {
+  try {
+    const win = await sendCDP('Browser.getWindowForTarget', { targetId });
+    const windowId = win.result?.windowId;
+    if (!windowId) return;
+    await sendCDP('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  } catch {}
+}
+
 async function minimizeTargetWindow(targetId) {
   const win = await sendCDP('Browser.getWindowForTarget', { targetId });
   const windowId = win.result?.windowId;
@@ -448,6 +462,11 @@ const server = http.createServer(async (req, res) => {
         try {
           await minimizeTargetWindow(targetId);
         } catch {}
+      } else {
+        // v64：前台建标签落在已最小化的窗口里时，createTarget 本身
+        // 不恢复窗口——标签建好了用户还是看不见。建完先恢复窗口
+        // （与 /activate 同款 restoreTargetWindow），再绑会话。
+        await restoreTargetWindow(targetId);
       }
       // Bind the CDP session eagerly (including about:blank tabs) so a later
       // navigate cannot race against Chrome freezing the fresh background tab.
@@ -477,8 +496,11 @@ const server = http.createServer(async (req, res) => {
       sessions.delete(q.target);
       sendJson(res, resp.result || { ok: true });
     } else if (pathname === '/activate') {
-      // Bring a tab (and its window) to the front: Target.activateTarget
-      // needs no session, just the browser-level connection.
+      // v64：只调 Target.activateTarget 弹不回最小化的窗口——激活标签
+      // 并不恢复窗口状态。先把窗口恢复出来（getWindowForTarget →
+      // setWindowBounds windowState 'normal'），再激活标签；恢复失败
+      // 静默跳过，仍照旧激活、仍回 ok，绝不阻塞调用方。
+      await restoreTargetWindow(q.target);
       await sendCDP('Target.activateTarget', { targetId: q.target });
       sendJson(res, { ok: true });
     } else if (pathname === '/navigate') {

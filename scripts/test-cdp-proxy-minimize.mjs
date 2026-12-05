@@ -3,7 +3,10 @@
 // 覆盖：第一个后台标签新开窗口 → setWindowBounds minimized；
 // v57 图2/图3：第二个后台标签复用已有窗口 → 也要最小化（旧行为
 // 是不最小化，建标签时已有窗口会被顶到前台闪一下）；前台标签 →
-// 不最小化。
+// 不最小化；v64：前台标签落在已最小化的窗口里时要先恢复窗口
+// （setWindowBounds normal），只调 Target.activateTarget 弹不回来。
+// 注意：setWindowBounds 既发 minimized 也发 normal，计数必须按
+// windowState 区分——只按方法名数会把恢复误算成最小化。
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -92,7 +95,8 @@ let proxyOutput = '';
 proxy.stdout.on('data', (d) => { proxyOutput += d; });
 proxy.stderr.on('data', (d) => { proxyOutput += d; });
 
-const minimizeCalls = () => calls.filter((c) => c.method === 'Browser.setWindowBounds');
+const minimizeCalls = () => calls.filter((c) => c.method === 'Browser.setWindowBounds' && c.params?.bounds?.windowState === 'minimized');
+const restoreCalls = () => calls.filter((c) => c.method === 'Browser.setWindowBounds' && c.params?.bounds?.windowState === 'normal');
 async function createTab(query) {
   const res = await fetch(`http://127.0.0.1:${PROXY_PORT}/new?${query}`, { signal: AbortSignal.timeout(15000) });
   return res.json();
@@ -132,6 +136,13 @@ try {
   const r3 = await createTab('url=https://example.com/job3');
   check(r3.targetId === 'tab-3', `前台标签建出 tab-3（实际 ${r3.targetId}）`);
   check(minimizeCalls().length === 4, `前台标签不最小化（实际 ${minimizeCalls().length} 次）`);
+  // v64：前台标签落在已最小化的窗口里时，createTarget 本身不恢复
+  // 窗口——建完先恢复 1 次（windowState normal），再绑会话。
+  check(restoreCalls().length === 1, `前台标签恢复窗口 1 次（实际 ${restoreCalls().length} 次）`);
+  check(restoreCalls()[0]?.params?.windowId === 2, '恢复的是 tab-3 所在的窗口 windowId 2');
+  const restoreAt = calls.findIndex((c) => c.method === 'Browser.setWindowBounds' && c.params?.bounds?.windowState === 'normal');
+  const attachTab3At = calls.findIndex((c, i) => c.method === 'Target.attachToTarget' && i > restoreAt);
+  check(restoreAt !== -1 && attachTab3At !== -1 && restoreAt < attachTab3At, '恢复窗口发生在绑定会话之前');
 
   // v54：/minimize 端点——站内自己开的标签认领后补最小化。
   const minRes = await fetch(`http://127.0.0.1:${PROXY_PORT}/minimize?target=tab-2`, { signal: AbortSignal.timeout(15000) });
