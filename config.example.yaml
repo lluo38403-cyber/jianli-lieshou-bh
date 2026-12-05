@@ -125,7 +125,7 @@ ai:
   # 模型由云端中转决定，本地不再填 model。
   # AI 走云端中转，服务商 Key 不再进包：exe 只调中转，不带任何 Key。
   # relay_token 只挡中转滥用、不是服务商 Key，丢了可在服务端轮换。
-  relay_url: "http://43.139.24.90:8687"
+  relay_url: "http://154.12.85.214:8687"
   relay_token: ""  # 由打包时注入，仓库里不放真值
   thinking: "auto"               # auto / disabled / enabled / off（切回直连时用）
   thinking_budget: 2048           # thinking=enabled 时使用，至少 1024

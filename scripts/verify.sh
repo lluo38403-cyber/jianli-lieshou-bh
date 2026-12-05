@@ -8,7 +8,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ZIP="${1:-$HOME/workspace/releases/简历猎手-windows-v2.zip}"
-RELAY_HEALTH="http://43.139.24.90:8687/api/ai/health"
+RELAY_HEALTH="http://154.12.85.214:8687/api/ai/health"
 FAIL=0
 
 section() { echo; echo "=== $1 ==="; }

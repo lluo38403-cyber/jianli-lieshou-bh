@@ -28,7 +28,7 @@ ZHIPU_DEFAULT_MODEL = "glm-4.7-flash"
 # /api/ai/chat；中转返回 OpenAI 兼容 JSON。relay_token 只挡中转
 # 滥用、不是服务商 Key，丢了可在服务端轮换。直连服务商的代码保留，
 # 改配置（ai.service/provider）就能切回去。
-RELAY_DEFAULT_URL = "http://43.139.24.90:8687"
+RELAY_DEFAULT_URL = "http://154.12.85.214:8687"
 
 # 失败时回落本地规则 / 固定招呼语 / 原简历、不暂停整批的服务商：
 # 智谱免费档限并发、Key 也可能没填，失败不该卡死流程；中转同理，
