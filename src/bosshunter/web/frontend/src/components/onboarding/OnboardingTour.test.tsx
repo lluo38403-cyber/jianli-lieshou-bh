@@ -61,7 +61,10 @@ it('walks from the highlighted config entry to the real form controls', async ()
   expect(screen.getByRole('dialog', { name: '交互引导' }).textContent).toContain('首页')
   fireEvent.click(screen.getByRole('link', { name: '首页' }))
   expect((await screen.findByRole('dialog', { name: '交互引导' })).textContent).toContain('连上浏览器')
-  fireEvent.click(screen.getByRole('button', { name: '下一步' }))
+  // v65：这一步是动作步——没有“下一步”，要点高亮的登录按钮进浏览器。
+  expect(screen.getByRole('dialog', { name: '交互引导' }).textContent).toContain('请点击高亮位置')
+  expect(screen.queryByRole('button', { name: '下一步' })).toBeNull()
+  fireEvent.click(screen.getByRole('link', { name: '连接 Chrome' }))
   expect(screen.getByRole('dialog', { name: '交互引导' }).textContent).toContain('检查能不能跑')
   fireEvent.click(screen.getByRole('button', { name: '检查准备情况' }))
   // v51：后面接了 7 步（找工作/打分/投递/投递跟进/卡密激活/更新检查/

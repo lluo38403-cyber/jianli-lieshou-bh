@@ -607,7 +607,7 @@ function GettingStartedCard({
         <Button size="sm" onClick={() => window.dispatchEvent(new Event(START_ONBOARDING_EVENT))}>带我走一遍</Button>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-card-border pt-3">
-        <span data-tour="chrome-guide" className="text-xs font-semibold text-primary">先在{browserName}里登录好招聘网站，再回来点检查。</span>
+        <span className="text-xs font-semibold text-primary">先在{browserName}里登录好招聘网站，再回来点检查。</span>
         <div className="flex flex-wrap gap-1.5" aria-label="去各平台登录">
           {PLATFORM_IDS.map(platform => (
             <button

@@ -202,6 +202,7 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
               {isOut && (
                 <button
                   type="button"
+                  data-tour={platform === 'boss' ? 'chrome-guide' : undefined}
                   onClick={() => { void handleOpenLogin(platform as PlatformId) }}
                   disabled={loginBusy !== null}
                   className="mt-2 w-full rounded-lg bg-danger px-2 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
@@ -212,6 +213,7 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
               {(status === 'unknown' || isChecking) && (
                 <button
                   type="button"
+                  data-tour={platform === 'boss' ? 'chrome-guide' : undefined}
                   onClick={() => { void handleOpenLogin(platform as PlatformId) }}
                   disabled={loginBusy !== null}
                   className="mt-2 w-full rounded-lg border border-card-border bg-card px-2 py-1.5 text-xs font-bold text-primary hover:border-primary/40 disabled:cursor-not-allowed disabled:opacity-50"
