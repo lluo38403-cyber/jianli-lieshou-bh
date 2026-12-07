@@ -355,6 +355,12 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
    * 现在放到 hook 里共享，两个按钮都走它，上限 10 分钟。 */
   const [loginWatch, setLoginWatch] = useState<LoginWatch | null>(null)
   const refreshPlatformLoginRef = useRef<(() => Promise<unknown>) | null>(null)
+  /** 切回面板时正在守登录用的：读最新的守望（不进 effect 依赖，避免
+   * 每轮 workbench 轮询都把 5 秒定时器拆了重建）。 */
+  const loginWatchRef = useRef<LoginWatch | null>(null)
+  loginWatchRef.current = loginWatch
+  /** 切回面板补查登录态的节流：10 秒内只补一次，频繁切回来不刷屏。 */
+  const lastWatchRefreshRef = useRef(0)
   const greetingRevisionRef = useRef(0)
   const firstLoadRef = useRef(true)
   /** 最近一次“没连上”报错是几点置上的（v36）：只有比它更新的检测
@@ -575,40 +581,59 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
   // 守望轮询：refreshPlatformLogin 放在 ref 里，父级每次渲染传的新
   // 箭头函数不会让定时器每轮都被重置、永远等不到 6 秒（v54 同款坑）。
   refreshPlatformLoginRef.current = refreshPlatformLogin
+  // 守望的同步判定：workbench 登录态一变就看一眼，登上立刻停、过期
+  // 立刻标 expired。这个 effect 只做判定、不建定时器。
   useEffect(() => {
     if (!loginWatch) return
     const info = workbench.platform_login?.[loginWatch.platform]
     const step = evaluateLoginWatch(loginWatch, Date.now(), info, null)
     if (step === 'stop') {
       setLoginWatch(null)
-      return
+    } else if (step === 'expired') {
+      // 已是 expired 就返回同一个对象：每次都造新对象会让本 effect
+      // （依赖 loginWatch 本身）无限重跑、面板卡死——v66 测试实测抓到。
+      setLoginWatch(previous => (previous && previous.phase !== 'expired' ? { ...previous, phase: 'expired' } : previous))
     }
-    if (step === 'expired') {
-      setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
-      return
-    }
-    if (loginWatch.phase !== 'waiting') return
+  }, [loginWatch, workbench.platform_login])
+
+  // 守望的 6 秒轮询（v66）：定时器只认守望本身（平台/截止时间/标签页
+  // id/阶段，都是稳定值），绝不依赖 workbench——以前依赖
+  // workbench.platform_login，5 秒一轮的 workbench 轮询每次都把定时器
+  // 拆了重建，6 秒永远等不到，守望名义上在跑、实际一次都没查过，首登
+  // 后登好了还显示掉线就是这么来的。每轮用刚刷回来的诊断直接推导，
+  // 不读闭包里的旧 workbench——旧值会把“已登上”算成“还在等”。
+  const loginWatchKey = loginWatch
+    ? `${loginWatch.platform}:${loginWatch.until}:${loginWatch.targetId ?? ''}:${loginWatch.phase}`
+    : null
+  useEffect(() => {
+    if (!loginWatch || loginWatch.phase !== 'waiting') return
     const timer = window.setInterval(() => {
       void (async () => {
         if (Date.now() > loginWatch.until) {
-          setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
+          // 已是 expired 就返回同一个对象（见同步判定那路的注释）。
+          setLoginWatch(previous => (previous && previous.phase !== 'expired' ? { ...previous, phase: 'expired' } : previous))
           return
         }
         const data = await refreshPlatformLoginRef.current?.()
         const diagnostics = (data as { diagnostics?: { targets?: unknown } } | null)?.diagnostics
-        const current = workbench.platform_login?.[loginWatch.platform]
+        const freshStates = derivePlatformLoginStates(data)
+        const current = freshStates?.[loginWatch.platform]
         const next = evaluateLoginWatch(loginWatch, Date.now(), current, diagnostics?.targets)
         if (next === 'stop') {
           setLoginWatch(null)
         } else if (next === 'tab_gone') {
-          setLoginWatch(previous => (previous ? { ...previous, phase: 'tab_gone' } : previous))
+          // 同上：已是该阶段就返回同一个对象，不造新对象重跑 effect。
+          setLoginWatch(previous => (previous && previous.phase !== 'tab_gone' ? { ...previous, phase: 'tab_gone' } : previous))
         } else if (next === 'expired') {
-          setLoginWatch(previous => (previous ? { ...previous, phase: 'expired' } : previous))
+          setLoginWatch(previous => (previous && previous.phase !== 'expired' ? { ...previous, phase: 'expired' } : previous))
         }
       })()
     }, 6000)
     return () => window.clearInterval(timer)
-  }, [loginWatch, workbench.platform_login])
+    // 故意只依赖守望本身的稳定键：workbench 每 5 秒变一次，挂进来就
+    // 回到 v66 之前“定时器永远等不到 6 秒”的老坑。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loginWatchKey])
 
   const updateJobStatus = useCallback(async (jobId: string, status: string) => {
     const res = await fetch('/api/jobs/status', {
@@ -711,7 +736,16 @@ export function useDashboard(scope: DashboardDataScope = 'all') {
     }, 20000)
     const pollIntervalMs = scope === 'monitor' ? 2000 : 5000
     const refreshWhenVisible = () => {
-      if (document.visibilityState === 'visible') void fetchAll()
+      if (document.visibilityState !== 'visible') return
+      void fetchAll()
+      // v66：切回面板时正在守登录，立刻重查一次登录态——只拉 workbench
+      // 的话只能看到巡检 4 分钟前写库的旧值，登好了也还是掉线；10 秒
+      // 内只补一次，频繁切回来不刷屏。
+      const watch = loginWatchRef.current
+      if (watch?.phase === 'waiting' && Date.now() - lastWatchRefreshRef.current > 10000) {
+        lastWatchRefreshRef.current = Date.now()
+        void refreshPlatformLoginRef.current?.()
+      }
     }
     // Embedded browsers can report a hidden document even while its panel is open.
     // Keep polling; browsers may throttle background timers, and focus also refreshes immediately.

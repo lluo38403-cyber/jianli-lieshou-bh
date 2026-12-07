@@ -175,3 +175,21 @@ it('守望中等登录、丢页、等满时各显示一句话，不悄悄停下�
   rerender(<PlatformStatusCard platformLogin={login} loginWatch={{ ...base, phase: 'expired' }} />)
   expect(screen.getByText(/等了 10 分钟还没登上/)).toBeTruthy()
 })
+
+it('v66：守望等登录时，已掉线的行不显示“已掉线”，只显示“正在确认”', () => {
+  // 截图里的矛盾：守望明明在等用户登录，卡片却在登录过程中宣判掉线。
+  // 等登上或等满之前，这行只显示正在确认，不带旧的掉线文案和时间。
+  const base = { platform: 'boss' as const, targetId: 't-9', startedAt: Date.now(), until: Date.now() + 600_000 }
+  const loginOut = {
+    boss: { status: 'logged_out' as const, checked_at: freshAt(), detail: 'BOSS 直聘页面停在登录页' },
+    zhilian: { status: 'unknown' as const },
+    '51job': { status: 'unknown' as const },
+    liepin: { status: 'unknown' as const },
+  }
+  render(<PlatformStatusCard platformLogin={loginOut} loginWatch={{ ...base, phase: 'waiting' }} />)
+  expect(screen.getByText('正在确认')).toBeTruthy()
+  expect(screen.getByText('正在等你登录，登好自动变已登录。')).toBeTruthy()
+  expect(screen.queryByText('已掉线')).toBeNull()
+  expect(screen.queryByText('BOSS 直聘页面停在登录页')).toBeNull()
+  expect(screen.queryByText(/掉线了，先重新登录再跑/)).toBeNull()
+})

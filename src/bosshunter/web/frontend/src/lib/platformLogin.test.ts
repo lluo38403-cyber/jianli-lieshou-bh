@@ -123,6 +123,37 @@ describe('derivePlatformLoginStates', () => {
     }))
     expect(verify?.boss?.status).toBe('logged_in')
   })
+
+  it('v66：BOSS 的 DOM 检查结论优先于 URL——没登录的岗位页不再算已登录', () => {
+    // 岗位页匿名可看：URL 不是登录页，但 DOM 看到顶栏登录按钮，就是掉线。
+    const states = derivePlatformLoginStates(diagnosticsResult({
+      boss_page: { status: 'login_required', message: 'BOSS 直聘页面要求登录' },
+    }))
+    expect(states?.boss?.status).toBe('logged_out')
+    expect(states?.boss?.detail).toBe('BOSS 直聘页面要求登录')
+  })
+
+  it('v66：BOSS 的 DOM 说已登录时，登录页 URL 的旧快照不再说了算', () => {
+    // 跳转窗口期：URL 还停在登录页，但 DOM 已看到搜索框、无登录墙。
+    const states = derivePlatformLoginStates(diagnosticsResult({
+      boss_tab: { targetId: '1', url: 'https://www.zhipin.com/web/user/login' },
+      boss_page: { status: 'ready', message: '已发现 BOSS 直聘搜索框，未发现登录墙' },
+    }))
+    expect(states?.boss?.status).toBe('logged_in')
+  })
+
+  it('v66：BOSS 的 DOM 没给明确结论时回落到 URL 口径，拦截算无法判断', () => {
+    const loginPage = derivePlatformLoginStates(diagnosticsResult({
+      boss_tab: { targetId: '1', url: 'https://www.zhipin.com/web/user/login' },
+      boss_page: { status: 'selector_changed', message: '未识别到 BOSS 直聘页面结构' },
+    }))
+    expect(loginPage?.boss?.status).toBe('logged_out')
+    const blocked = derivePlatformLoginStates(diagnosticsResult({
+      boss_page: { status: 'blocked', message: 'BOSS 直聘页面受到验证码、频率限制或账号异常拦截' },
+    }))
+    expect(blocked?.boss?.status).toBe('unknown')
+    expect(blocked?.boss?.detail).toBe('BOSS 直聘页面受到验证码、频率限制或账号异常拦截')
+  })
 })
 
 describe('isPlatformLoginStale / getEffectiveLoginStatus', () => {

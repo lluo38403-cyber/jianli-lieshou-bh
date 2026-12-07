@@ -102,6 +102,75 @@ class BrowserDiagnosticsTests(unittest.TestCase):
 
         self.assertEqual(result["boss_tab"]["targetId"], "1")
 
+    def test_boss_page_script_recognizes_header_login_button_and_search_box(self):
+        # v66：BOSS 的 DOM 判定用实测的页面特征——未登录时顶栏有且仅有
+        # 一个登录按钮 a[ka="header-login"]（线上首页拉回核实），搜索框是
+        # placeholder="搜索职位、公司" 的 input.ipt-search。
+        from bosshunter.browser.diagnostics import _BOSS_PAGE_STATE_SCRIPT
+
+        self.assertIn('a[ka="header-login"]', _BOSS_PAGE_STATE_SCRIPT)
+        self.assertIn('.header-login-btn', _BOSS_PAGE_STATE_SCRIPT)
+        self.assertIn('搜索职位', _BOSS_PAGE_STATE_SCRIPT)
+        self.assertIn('input.ipt-search', _BOSS_PAGE_STATE_SCRIPT)
+        self.assertIn("扫码登录", _BOSS_PAGE_STATE_SCRIPT)
+
+    @patch("bosshunter.browser.diagnostics.evaluate")
+    @patch("bosshunter.browser.diagnostics.runtime_health")
+    @patch("bosshunter.browser.diagnostics.runtime_targets")
+    @patch("bosshunter.browser.diagnostics.ensure_runtime")
+    @patch("bosshunter.browser.diagnostics.check_node_available")
+    def test_run_browser_diagnostics_reports_boss_page_state(
+        self, check_node, ensure_runtime, runtime_targets, runtime_health, evaluate
+    ):
+        # v66：诊断结果里多一个 boss_page，与三平台的 *_page 同款。
+        from bosshunter.browser.diagnostics import run_browser_diagnostics
+
+        check_node.return_value = {"available": True, "version": "v22.1.0"}
+        ensure_runtime.return_value = True
+        runtime_health.return_value = {"runtime": "bosshunter", "browserName": "Google Chrome"}
+        runtime_targets.return_value = [
+            {"targetId": "1", "url": "https://www.zhipin.com/web/geek/job", "title": "BOSS直聘"},
+        ]
+        evaluate.return_value = {"status": "ready", "message": "已发现 BOSS 直聘搜索框，未发现登录墙"}
+
+        result = run_browser_diagnostics({"browser": {"proxy_port": 3456}})
+
+        self.assertEqual(result["boss_tab"]["targetId"], "1")
+        self.assertEqual(result["boss_page"]["status"], "ready")
+
+    @patch("bosshunter.browser.diagnostics.evaluate")
+    @patch("bosshunter.browser.diagnostics.runtime_health")
+    @patch("bosshunter.browser.diagnostics.runtime_targets")
+    @patch("bosshunter.browser.diagnostics.ensure_runtime")
+    @patch("bosshunter.browser.diagnostics.check_node_available")
+    def test_boss_anonymous_job_page_is_login_required_not_logged_in(
+        self, check_node, ensure_runtime, runtime_targets, runtime_health, evaluate
+    ):
+        # v66：岗位页匿名可看——只靠 URL 会把没登录的岗位页算成已登录；
+        # DOM 在岗位页上看到顶栏登录按钮，就是掉线。
+        from bosshunter.browser.diagnostics import run_browser_diagnostics
+
+        check_node.return_value = {"available": True, "version": "v22.1.0"}
+        ensure_runtime.return_value = True
+        runtime_health.return_value = {"runtime": "bosshunter", "browserName": "Google Chrome"}
+        runtime_targets.return_value = [
+            {"targetId": "1", "url": "https://www.zhipin.com/web/user/login", "title": "登录"},
+            {"targetId": "2", "url": "https://www.zhipin.com/web/geek/job", "title": "BOSS直聘"},
+        ]
+
+        def _page_state(target_id, script, timeout=5):
+            if target_id == "2":
+                return {"status": "login_required", "message": "BOSS 直聘页面要求登录"}
+            return {"status": "ready", "message": "已发现 BOSS 直聘搜索框，未发现登录墙"}
+
+        evaluate.side_effect = _page_state
+
+        result = run_browser_diagnostics({"browser": {"proxy_port": 3456}})
+
+        # 挑出来的是岗位页（非登录 URL），但 DOM 说它要求登录。
+        self.assertEqual(result["boss_tab"]["targetId"], "2")
+        self.assertEqual(result["boss_page"]["status"], "login_required")
+
     @patch("bosshunter.browser.diagnostics.runtime_targets")
     @patch("bosshunter.browser.diagnostics.runtime_health")
     @patch("bosshunter.browser.diagnostics.ensure_runtime")

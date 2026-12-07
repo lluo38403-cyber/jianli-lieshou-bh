@@ -156,6 +156,38 @@ class DerivePlatformLoginStatesTests(unittest.TestCase):
         )
         self.assertEqual(states["boss"]["status"], "logged_in")
 
+    def test_boss_dom_login_required_beats_non_login_url(self):
+        # v66：岗位页匿名可看——URL 不是登录页，但 DOM 看到顶栏登录按钮，就是掉线。
+        states = derive_platform_login_states(
+            self._result(boss_page={"status": "login_required", "message": "BOSS 直聘页面要求登录"})
+        )
+        self.assertEqual(states["boss"]["status"], "logged_out")
+        self.assertEqual(states["boss"]["detail"], "BOSS 直聘页面要求登录")
+
+    def test_boss_dom_ready_beats_stale_login_url(self):
+        # v66：跳转窗口期——URL 还停在登录页，但 DOM 已看到搜索框、无登录墙。
+        states = derive_platform_login_states(
+            self._result(
+                boss_tab={"targetId": "1", "url": "https://www.zhipin.com/web/user/login"},
+                boss_page={"status": "ready", "message": "已发现 BOSS 直聘搜索框，未发现登录墙"},
+            )
+        )
+        self.assertEqual(states["boss"]["status"], "logged_in")
+
+    def test_boss_dom_unknown_falls_back_to_url_and_blocked_is_unknown(self):
+        states = derive_platform_login_states(
+            self._result(
+                boss_tab={"targetId": "1", "url": "https://www.zhipin.com/web/user/login"},
+                boss_page={"status": "selector_changed", "message": "未识别到 BOSS 直聘页面结构"},
+            )
+        )
+        self.assertEqual(states["boss"]["status"], "logged_out")
+        blocked = derive_platform_login_states(
+            self._result(boss_page={"status": "blocked", "message": "BOSS 直聘页面受到验证码、频率限制或账号异常拦截"})
+        )
+        self.assertEqual(blocked["boss"]["status"], "unknown")
+        self.assertEqual(blocked["boss"]["detail"], "BOSS 直聘页面受到验证码、频率限制或账号异常拦截")
+
     def test_login_required_pages_are_logged_out(self):
         states = derive_platform_login_states(
             self._result(

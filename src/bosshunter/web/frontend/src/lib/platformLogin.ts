@@ -3,15 +3,19 @@ import { PLATFORM_IDS, type PlatformId } from '@/lib/platforms'
 
 /**
  * 各平台登录态的前端推导：与后端 preflight.derive_platform_login_states
- * 同一份判定口径（BOSS 看标签页地址是否停在登录页，其余三平台看页面
- * 检测结果；浏览器没连上时无法判断，返回 null、沿用旧值——与后台
- * 巡检“连不上不写库”的口径一致）。后端改了判定口径时这里要同步改，
- * 否则卡片和“检查能不能跑”会各说各话。
+ * 同一份判定口径（BOSS 先看 DOM 检查结果 boss_page：ready=已登录，
+ * login_required=已掉线，blocked=无法判断；DOM 没给明确结论时回落到
+ * 标签页地址是否停在登录页；其余三平台看页面检测结果；浏览器没连上
+ * 时无法判断，返回 null、沿用旧值——与后台巡检“连不上不写库”的口径
+ * 一致）。后端改了判定口径时这里要同步改，否则卡片和“检查能不能跑”
+ * 会各说各话。
  *
  * BOSS 登录页是精确判定，与采集侧 boss.py 同一正则：
  * /\/web\/user\/(?:login|\?ka=header-login)/i —— 只有登录页才算掉线，
  * 个人中心页 https://www.zhipin.com/web/user/ 是已登录，绝不能再用
- * '/user/' 宽松子串判掉线。
+ * '/user/' 宽松子串判掉线。只靠 URL 还会把“没登录也能看的岗位页”
+ * 算成已登录（v66：DOM 先看顶栏登录按钮/登录墙，见 diagnostics.py
+ * 的 _BOSS_PAGE_STATE_SCRIPT）。
  */
 export function isBossLoginUrl(url: string): boolean {
   return /\/web\/user\/(?:login|\?ka=header-login)/i.test(url || '')
@@ -39,7 +43,18 @@ export function derivePlatformLoginStates(
 
   const states: Partial<Record<PlatformId, PlatformLoginInfo>> = {}
   const bossUrl = tabUrl(result.boss_tab).toLowerCase()
-  if (!isRecord(result.boss_tab)) {
+  // v66：BOSS 先看 DOM 检查结果（boss_page），明确结论才定；DOM 没给
+  // 明确结论（selector_changed/检查失败/没跑）时回落到 URL 口径。
+  const bossPage = pageState(result.boss_page)
+  const bossPageStatus = String(bossPage.status || '')
+  const bossPageMessage = String(bossPage.message || '')
+  if (bossPageStatus === 'ready') {
+    states.boss = { status: 'logged_in', checked_at: now, detail: bossPageMessage || '已发现 BOSS 直聘页面，未见登录页' }
+  } else if (bossPageStatus === 'login_required') {
+    states.boss = { status: 'logged_out', checked_at: now, detail: bossPageMessage || 'BOSS 直聘页面要求登录' }
+  } else if (bossPageStatus === 'blocked') {
+    states.boss = { status: 'unknown', checked_at: now, detail: bossPageMessage || 'BOSS 直聘页面受到拦截，登录态无法判断' }
+  } else if (!isRecord(result.boss_tab)) {
     // v58 图1：明说这是工作浏览器——用户在日常浏览器里登着 BOSS，
     // 程序看不到（工作浏览器是专用配置目录）；以前只写“未发现已打开
     // 的页面”，用户以为程序瞎了。

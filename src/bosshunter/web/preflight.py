@@ -586,9 +586,10 @@ def check_browser_connection(config: dict, collection_options: dict | None = Non
 		platform_status = "error" if explicit_selection else "warning"
 		if "boss" in selected_platforms:
 			boss_tab = result.get("boss_tab")
+			boss_page = result.get("boss_page") if isinstance(result.get("boss_page"), dict) else {}
 			if boss_tab:
 				url = str(boss_tab.get("url") or "")
-				if is_boss_login_url(url):
+				if is_boss_login_url(url) or str(boss_page.get("status") or "") == "login_required":
 					checks.append(
 						_check(
 							"boss_login",
@@ -694,10 +695,13 @@ _PLATFORM_DISPLAY_NAMES = {"boss": "BOSS 直聘", "zhilian": "智联", "51job": 
 def derive_platform_login_states(result: dict) -> dict[str, dict[str, str | None]]:
 	"""从一次 run_browser_diagnostics 结果推导四平台登录态。
 
-	判定口径：BOSS 看标签页地址是否停在登录页；其余三平台看 DOM
-	检测结果（ready=已登录，login_required=已掉线，blocked/结构未识别/
-	没打开页面=无法判断 unknown）。浏览器未连接时全部 unknown，
-	绝不把“连不上”误标成掉线。
+	判定口径：BOSS 先看 DOM 检查结果（boss_page：ready=已登录，
+	login_required=已掉线，blocked=无法判断 unknown），DOM 没给明确
+	结论（selector_changed/检查失败/没跑）时回落到标签页地址是否停
+	在登录页——只靠 URL 会把“没登录也能看的岗位页”算成已登录；其
+	余三平台看 DOM 检测结果（ready=已登录，login_required=已掉线，
+	blocked/结构未识别/没打开页面=无法判断 unknown）。浏览器未连接
+	时全部 unknown，绝不把“连不上”误标成掉线。
 	"""
 	if not isinstance(result, dict) or not result.get("chrome"):
 		return {
@@ -706,7 +710,16 @@ def derive_platform_login_states(result: dict) -> dict[str, dict[str, str | None
 		}
 	states: dict[str, dict[str, str | None]] = {}
 	boss_tab = result.get("boss_tab")
-	if isinstance(boss_tab, dict):
+	boss_page = result.get("boss_page") if isinstance(result.get("boss_page"), dict) else {}
+	boss_page_status = str(boss_page.get("status") or "")
+	boss_page_message = str(boss_page.get("message") or "")
+	if boss_page_status == "ready":
+		states["boss"] = {"status": "logged_in", "detail": boss_page_message or "已发现 BOSS 直聘页面，未见登录页"}
+	elif boss_page_status == "login_required":
+		states["boss"] = {"status": "logged_out", "detail": boss_page_message or "BOSS 直聘页面要求登录"}
+	elif boss_page_status == "blocked":
+		states["boss"] = {"status": "unknown", "detail": boss_page_message or "BOSS 直聘页面受到拦截，登录态无法判断"}
+	elif isinstance(boss_tab, dict):
 		url = str(boss_tab.get("url") or "")
 		if is_boss_login_url(url):
 			states["boss"] = {"status": "logged_out", "detail": "BOSS 直聘页面停在登录页"}

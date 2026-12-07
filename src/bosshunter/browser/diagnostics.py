@@ -161,7 +161,39 @@ _PAGE_STATE_SCRIPTS = {
     "liepin": _LIEPIN_PAGE_STATE_SCRIPT,
 }
 
-_PLATFORM_DISPLAY_NAMES = {"zhilian": "智联", "51job": "前程无忧", "liepin": "猎聘"}
+_PLATFORM_DISPLAY_NAMES = {"boss": "BOSS 直聘", "zhilian": "智联", "51job": "前程无忧", "liepin": "猎聘"}
+
+
+# BOSS 页面状态检测脚本（v66）：只读已打开标签页的 DOM，不开新页、不发请求。
+# 与其余三平台同一模板思路，但选择器是实测的 BOSS 页面特征（2026-12-07
+# 线上拉回核实）：未登录时顶栏有且仅有一个登录按钮
+# <a href="https://www.zhipin.com/web/user/" ka="header-login"
+# class="btn btn-outline header-login-btn">登录/注册；已登录的页面顶栏是用户
+# 菜单、没有这个按钮；搜索框是 <input placeholder="搜索职位、公司"
+# class="ipt-search">。只靠 URL 会把“没登录也能看的岗位页”算成已登录
+# （BOSS 岗位页匿名可看），所以非登录 URL 的页也要过一遍 DOM：看到
+# 登录按钮/登录墙才是掉线，没看到登录墙且有搜索框才是已登录。
+_BOSS_PAGE_STATE_SCRIPT = """
+(() => {
+  const text = document.body ? document.body.innerText : '';
+  if (/验证码|滑块|访问频繁|频率限制|账号异常|拒绝访问/.test(text)) {
+    return JSON.stringify({status: 'blocked', message: 'BOSS 直聘页面受到验证码、频率限制或账号异常拦截'});
+  }
+  const loginBtn = document.querySelector('a[ka="header-login"], .header-login-btn');
+  const loginBtnVisible = Boolean(loginBtn && loginBtn.getClientRects().length > 0);
+  const strongLoginWallText = /登录查看更多|登录查看全部|立即登录/.test(text);
+  const loginWallText = /请先登录|请登录|登录后(?:查看|继续|获取)|登录失效|账号登录|扫码登录/.test(text);
+  const loginDialog = Boolean(document.querySelector('[role="dialog"], .login-dialog, [class*="login-modal"], [class*="login-dialog"]'));
+  if (loginBtnVisible || strongLoginWallText || (loginWallText && loginDialog)) {
+    return JSON.stringify({status: 'login_required', message: 'BOSS 直聘页面要求登录'});
+  }
+  const searchInput = document.querySelector('input[placeholder*="搜索职位"], input[placeholder*="搜索"], input.ipt-search, .search-input input');
+  if (searchInput) {
+    return JSON.stringify({status: 'ready', message: '已发现 BOSS 直聘搜索框，未发现登录墙'});
+  }
+  return JSON.stringify({status: 'selector_changed', message: '未识别到 BOSS 直聘页面结构'});
+})()
+"""
 
 
 def _inspect_page(target: dict[str, Any] | None, platform: str, script: str) -> dict[str, str]:
@@ -216,6 +248,16 @@ def inspect_51job_page(target: dict[str, Any] | None) -> dict[str, str]:
 def inspect_liepin_page(target: dict[str, Any] | None) -> dict[str, str]:
     """Inspect only the visible DOM state of an existing Liepin tab."""
     return inspect_platform_page(target, "liepin")
+
+
+def inspect_boss_page(target: dict[str, Any] | None) -> dict[str, str]:
+    """Inspect an existing BOSS tab's DOM login state (v66).
+
+    只看已打开的 BOSS 标签页：顶栏登录按钮/登录墙在就是掉线，有搜索框
+    且无登录墙就是已登录；结构未识别时返回 selector_changed，调用方按
+    URL 口径回落，不把“没认出来”当成掉线。
+    """
+    return _inspect_page(target, "boss", _BOSS_PAGE_STATE_SCRIPT)
 
 
 def _find_tab_by_domain(targets: list[dict[str, Any]] | None, domain: str) -> dict[str, Any] | None:
@@ -431,7 +473,11 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None, allow_launch: 
     # （单平台 3 页 × 2 秒），加前面取 targets 的时间也在前端 15 秒
     # 兜底内；某平台检查抛错只影响它自己，不拖垮整轮诊断。
     if runtime_ready:
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            # v66：BOSS 也过一遍 DOM——只靠 URL 会把“没登录也能看的岗位页”
+            # 算成已登录；有登录按钮/登录墙才是掉线。只查 _pick_boss_tab 挑
+            # 出的那一页（登录页 + 岗位页并存时取岗位页），与三平台并行跑。
+            boss_future = pool.submit(inspect_boss_page, boss_tab) if boss_tab is not None else None
             zhilian_future = pool.submit(
                 _pick_best_platform_tab, targets, "zhaopin.com", inspect_zhilian_page
             )
@@ -441,6 +487,10 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None, allow_launch: 
             liepin_future = pool.submit(
                 _pick_best_platform_tab, targets, "liepin.com", inspect_liepin_page
             )
+            try:
+                boss_page = boss_future.result() if boss_future is not None else None
+            except Exception:
+                boss_page = {"status": "unknown", "message": "BOSS 直聘页面状态检查失败，请重新检查浏览器连接"}
             try:
                 zhilian_tab, zhilian_page = zhilian_future.result()
             except Exception:
@@ -454,6 +504,7 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None, allow_launch: 
             except Exception:
                 liepin_tab, liepin_page = None, {"status": "unknown", "message": "猎聘页面状态检查失败，请重新检查浏览器连接"}
     else:
+        boss_page = None
         zhilian_tab, zhilian_page = None, None
         job51_tab, job51_page = None, None
         liepin_tab, liepin_page = None, None
@@ -480,6 +531,7 @@ def run_browser_diagnostics(config: dict[str, Any] | None = None, allow_launch: 
         "chrome": chrome_connected,
         "targets": targets or [],
         "boss_tab": boss_tab,
+        "boss_page": boss_page,
         "zhilian_tab": zhilian_tab,
         "zhilian_page": zhilian_page,
         "job51_tab": job51_tab,

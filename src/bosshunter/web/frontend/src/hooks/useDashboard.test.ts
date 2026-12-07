@@ -377,6 +377,99 @@ describe('platform login states', () => {
   })
 })
 
+describe('login watch', () => {
+  // v66 回归：守望的 6 秒定时器以前依赖 workbench.platform_login，5 秒
+  // 一轮的 workbench 轮询每次都把它拆了重建，6 秒永远等不到，首登后登
+  // 好了还显示掉线。下面两例用假定时器复现这个时序：5 秒轮询照常跑，
+  // 6 秒 tick 必须照样发诊断、登上就停；等满 10 分钟没登上才标过期。
+  const diagnosticsFor = (mode: 'login' | 'loggedIn') => ({
+    ok: true,
+    diagnostics: mode === 'login'
+      ? {
+          chrome: true,
+          targets: [{ targetId: 't-1', url: 'https://www.zhipin.com/web/user/login' }],
+          boss_tab: { targetId: 't-1', url: 'https://www.zhipin.com/web/user/login' },
+        }
+      : {
+          chrome: true,
+          targets: [{ targetId: 't-1', url: 'https://www.zhipin.com/web/geek/job' }],
+          boss_tab: { targetId: 't-1', url: 'https://www.zhipin.com/web/geek/job' },
+          boss_page: { status: 'ready', message: '已发现 BOSS 直聘搜索框，未发现登录墙' },
+        },
+  })
+
+  it('5 秒轮询在跑，6 秒守望照样 tick、登上 6 秒内停下', async () => {
+    vi.useFakeTimers()
+    let diagnosticsMode: 'login' | 'loggedIn' = 'login'
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/browser/diagnostics' && init?.method === 'POST') return jsonResponse(diagnosticsFor(diagnosticsMode))
+      if (url === '/api/workbench') {
+        return jsonResponse({
+          pending_confirmation: [], pending_greetings: [], send_errors: [], needs_resume: [],
+          platform_login: { boss: { status: 'logged_out', checked_at: new Date().toISOString(), detail: 'BOSS 直聘页面停在登录页' } },
+        })
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, unmount } = renderHook(() => useDashboard('workbench'))
+    await act(async () => {})
+    expect(result.current.loading).toBe(false)
+    expect(result.current.workbench.platform_login?.boss?.status).toBe('logged_out')
+
+    act(() => { result.current.startLoginWatch('boss', 't-1') })
+    expect(result.current.loginWatch?.phase).toBe('waiting')
+
+    const diagnosticsCalls = () => fetchMock.mock.calls.filter(([url, init]) =>
+      String(url) === '/api/browser/diagnostics' && (init as RequestInit)?.method === 'POST').length
+    // 5 秒只够 workbench 轮询跑一轮，守望的 6 秒 tick 还没到：不该发诊断。
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(diagnosticsCalls()).toBe(0)
+    expect(result.current.loginWatch?.phase).toBe('waiting')
+    // 再 1 秒到 6 秒：tick 必须发诊断；这轮还是登录页，继续等。
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(diagnosticsCalls()).toBe(1)
+    expect(result.current.loginWatch?.phase).toBe('waiting')
+    // 用户登好了：下一轮 tick 就该停守望、卡片变已登录。
+    diagnosticsMode = 'loggedIn'
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+    expect(diagnosticsCalls()).toBe(2)
+    expect(result.current.loginWatch).toBeNull()
+    expect(result.current.workbench.platform_login?.boss?.status).toBe('logged_in')
+    unmount()
+  })
+
+  it('登录页一直开着就一直等，等满 10 分钟才标过期', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/browser/diagnostics' && init?.method === 'POST') return jsonResponse(diagnosticsFor('login'))
+      if (url === '/api/workbench') {
+        return jsonResponse({
+          pending_confirmation: [], pending_greetings: [], send_errors: [], needs_resume: [],
+          platform_login: { boss: { status: 'logged_out', checked_at: new Date().toISOString(), detail: 'BOSS 直聘页面停在登录页' } },
+        })
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, unmount } = renderHook(() => useDashboard('workbench'))
+    await act(async () => {})
+    act(() => { result.current.startLoginWatch('boss', 't-1') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+    expect(result.current.loginWatch?.phase).toBe('waiting')
+    // 把表拨到截止时间之后，再手动刷一次 workbench：同步判定那路
+    // 看到过期就标 expired。不用真的空转 10 分钟定时器——把假时钟
+    // 一次拨 600 秒会让 120 轮轮询 + 100 轮 tick 全变成“过期待发”，
+    // 下一次推进时集中爆发、worker 直接堆内存 OOM（实测挂死）。
+    vi.setSystemTime(Date.now() + 600_000)
+    await act(async () => { await result.current.refresh() })
+    expect(result.current.loginWatch?.phase).toBe('expired')
+    unmount()
+  })
+})
+
 describe('dashboard does not stall on a stalled response body', () => {
   it('clears the skeleton when res.json() never resolves', async () => {
     vi.useFakeTimers()

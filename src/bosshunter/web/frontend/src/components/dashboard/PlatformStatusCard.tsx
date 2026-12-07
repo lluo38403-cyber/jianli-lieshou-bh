@@ -72,7 +72,11 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
     // 任务进行中，已登录的行过期也不算“旧值”（见 getEffectiveLoginStatus
     // 的 taskActive 口径）：文案和时间照常展示，不先藏起来。
     const freshInfo = info && (!isPlatformLoginStale(info, nowMs) || (taskActive && info.status === 'logged_in')) ? info : undefined
-    return { platform, info, freshInfo, status: getEffectiveLoginStatus(info, nowMs, checking, taskActive) }
+    // v66：正在守这个平台登录时，不许因为一次登录页快照就显示“已掉线”——
+    // 守望明明在等用户登录，卡片却在登录过程中宣判掉线，截图里就是这么
+    // 错的。等登上（停守望）或等满 10 分钟之前，这行只显示“正在确认”。
+    const watchWaiting = loginWatch?.platform === platform && loginWatch.phase === 'waiting'
+    return { platform, info, freshInfo, status: watchWaiting ? 'checking' : getEffectiveLoginStatus(info, nowMs, checking, taskActive) }
   })
   const loggedOut = tiles.filter(tile => tile.status === 'logged_out')
   // 四个平台提示完全一样时（比如都没连上浏览器），只在卡片顶部显示一次。
@@ -170,10 +174,13 @@ export function PlatformStatusCard({ platformLogin, browserName = '浏览器', o
           const isOut = status === 'logged_out'
           const isChecking = status === 'checking'
           // v55 图1：守望发现登录页丢了时，该行的文案直接说丢页原因，
-          // 不再留一句含糊的“未发现已打开的页面”。
-          const detail = loginWatch?.platform === platform && loginWatch.phase === 'tab_gone'
-            ? '登录页不在工作浏览器里，点下面“去登录”重新打开。'
-            : freshInfo?.detail
+          // 不再留一句含糊的“未发现已打开的页面”。v66：守望等登录时该行
+          // 不再留“页面停在登录页”的旧文案，改说正在等登录。
+          const detail = loginWatch?.platform === platform && loginWatch.phase === 'waiting'
+            ? '正在等你登录，登好自动变已登录。'
+            : loginWatch?.platform === platform && loginWatch.phase === 'tab_gone'
+              ? '登录页不在工作浏览器里，点下面“去登录”重新打开。'
+              : freshInfo?.detail
           return (
             <div
               key={platform}
