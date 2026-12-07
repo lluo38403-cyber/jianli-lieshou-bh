@@ -60,17 +60,15 @@ BOSS_FILTER_OPTIONS: dict[str, dict[str, str]] = {
         "0-20人": "301", "20-99人": "302", "100-499人": "303",
         "500-999人": "304", "1000-9999人": "305", "10000人以上": "306",
     },
-    "salary": {
-        "3K以下": "402", "3-5K": "403", "5-10K": "404",
-        "10-20K": "405", "20-50K": "406", "50K以上": "407",
-    },
 }
+# v67：工资范围下拉已删，只留 profile.salary_min/max（千元）做薪资
+# 筛选。BOSS_FILTER_OPTIONS / BOSS_FILTER_PARAMS 里不再有 salary，
+# normalize_boss_search_filters 会把已保存的 filters.salary 直接丢掉。
 BOSS_FILTER_PARAMS = {
     "job_type": "jobType",
     "experience": "experience",
     "degree": "degree",
     "scale": "scale",
-    "salary": "salary",
     "industry": "industry",
 }
 _FILTER_SEPARATOR = re.compile(r"[,，、;；]")

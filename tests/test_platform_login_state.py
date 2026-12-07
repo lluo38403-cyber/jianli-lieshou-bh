@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from bosshunter.db import (
     breaker_is_suspended,
+    breaker_record_failure,
     get_all_platform_login_states,
     get_db,
     get_platform_login_state,
@@ -70,45 +71,59 @@ class PlatformLoginStateDbTests(unittest.TestCase):
         finally:
             db.close()
 
-    def test_logged_out_suspends_platform_for_today(self):
+    def test_logged_out_does_not_suspend_platform(self):
+        # v67：登录态不是投递失败。全新安装第一次检查就发现掉线
+        # （之前从没登录过），也不得挂起当天、弹出“连续失败触发了熔断”。
         db = _fresh_db(self)
         try:
             self.assertFalse(breaker_is_suspended(db, "boss"))
             record_platform_login_state(db, "boss", "logged_out", "页面停在登录页")
             self.assertEqual(get_platform_login_state(db, "boss")["status"], "logged_out")
-            self.assertTrue(breaker_is_suspended(db, "boss"))
+            self.assertFalse(breaker_is_suspended(db, "boss"))
+            self.assertIsNone(
+                db.execute(
+                    "SELECT platform FROM platform_breakers WHERE platform = ?",
+                    ("boss",),
+                ).fetchone()
+            )
         finally:
             db.close()
 
-    def test_repeated_logged_out_does_not_stack_breaker(self):
+    def test_repeated_logged_out_does_not_touch_breaker(self):
+        # v67：掉线期间的重复检查只刷新登录态，熔断计数器完全不动。
         db = _fresh_db(self)
         try:
             record_platform_login_state(db, "liepin", "logged_out", "掉线")
-            failures = db.execute(
-                "SELECT consecutive_failures FROM platform_breakers WHERE platform = ?",
-                ("liepin",),
-            ).fetchone()["consecutive_failures"]
             record_platform_login_state(db, "liepin", "logged_out", "仍掉线")
             record_platform_login_state(db, "liepin", "logged_out", "还掉线")
-            again = db.execute(
-                "SELECT consecutive_failures FROM platform_breakers WHERE platform = ?",
-                ("liepin",),
-            ).fetchone()["consecutive_failures"]
-            self.assertEqual(failures, 1)
-            self.assertEqual(again, 1)
-            self.assertTrue(breaker_is_suspended(db, "liepin"))
+            self.assertFalse(breaker_is_suspended(db, "liepin"))
+            self.assertIsNone(
+                db.execute(
+                    "SELECT platform FROM platform_breakers WHERE platform = ?",
+                    ("liepin",),
+                ).fetchone()
+            )
         finally:
             db.close()
 
-    def test_logged_in_does_not_clear_breaker_suspension(self):
+    def test_login_state_changes_do_not_touch_delivery_breaker(self):
+        # v67：登录态变化与投递熔断彻底脱钩。真实连续投递失败挂起
+        # 后，登录、掉线都既不清挂起、也不改计数。
         db = _fresh_db(self)
         try:
-            record_platform_login_state(db, "boss", "logged_out", "掉线")
+            self.assertFalse(breaker_record_failure(db, "boss", max_failures=3))
+            self.assertFalse(breaker_record_failure(db, "boss", max_failures=3))
+            self.assertTrue(breaker_record_failure(db, "boss", max_failures=3))
             self.assertTrue(breaker_is_suspended(db, "boss"))
             record_platform_login_state(db, "boss", "logged_in", "又登录了")
             self.assertEqual(get_platform_login_state(db, "boss")["status"], "logged_in")
-            # 熔断挂起的当天任务按原有规则到当天结束才恢复，不因一次
-            # 登录态回升就悄悄清掉。
+            self.assertTrue(breaker_is_suspended(db, "boss"))
+            record_platform_login_state(db, "boss", "logged_out", "又掉了")
+            failures = db.execute(
+                "SELECT consecutive_failures FROM platform_breakers WHERE platform = ?",
+                ("boss",),
+            ).fetchone()["consecutive_failures"]
+            self.assertEqual(failures, 3)
             self.assertTrue(breaker_is_suspended(db, "boss"))
         finally:
             db.close()
@@ -219,7 +234,7 @@ class DerivePlatformLoginStatesTests(unittest.TestCase):
         states = derive_platform_login_states({"chrome": False})
         self.assertTrue(all(state["status"] == "unknown" for state in states.values()))
 
-    def test_refresh_persists_states_and_suspends_logged_out(self):
+    def test_refresh_persists_states_without_suspending_logged_out(self):
         db = _fresh_db(self)
         try:
             states = refresh_platform_login_states(
@@ -231,7 +246,8 @@ class DerivePlatformLoginStatesTests(unittest.TestCase):
             self.assertEqual(states["zhilian"]["status"], "logged_out")
             self.assertEqual(get_platform_login_state(db, "zhilian")["status"], "logged_out")
             self.assertEqual(get_platform_login_state(db, "boss")["status"], "logged_in")
-            self.assertTrue(breaker_is_suspended(db, "zhilian"))
+            # v67：掉线只记登录态，不触发熔断。
+            self.assertFalse(breaker_is_suspended(db, "zhilian"))
             self.assertFalse(breaker_is_suspended(db, "boss"))
         finally:
             db.close()
@@ -262,7 +278,8 @@ class NeedsLoginMarksLoggedOutTests(unittest.TestCase):
                 result = sender_risk("target-1", "boss", {"_db": db})
             self.assertEqual(result["error"], "needs_login")
             self.assertEqual(get_platform_login_state(db, "boss")["status"], "logged_out")
-            self.assertTrue(breaker_is_suspended(db, "boss"))
+            # v67：投递中发现掉线只记登录态，不触发熔断。
+            self.assertFalse(breaker_is_suspended(db, "boss"))
         finally:
             db.close()
 
@@ -285,7 +302,8 @@ class NeedsLoginMarksLoggedOutTests(unittest.TestCase):
                 result = delivery_risk("target-1", "zhilian", {"_db": db})
             self.assertEqual(result["error"], "needs_login")
             self.assertEqual(get_platform_login_state(db, "zhilian")["status"], "logged_out")
-            self.assertTrue(breaker_is_suspended(db, "zhilian"))
+            # v67：投递中发现掉线只记登录态，不触发熔断。
+            self.assertFalse(breaker_is_suspended(db, "zhilian"))
         finally:
             db.close()
 

@@ -2561,10 +2561,71 @@ class WebApiRouteTests(unittest.TestCase):
 
         self.assertTrue(status.startswith("409"), body)
         payload = json.loads(body)
-        self.assertEqual(payload["error"], "所选岗位尚未完成评分筛选或确认，暂不能投递")
+        # v67：还没打分的岗位单独给“没打完分”的提示，不再说“尚未完成评分筛选或确认”。
+        self.assertEqual(payload["error"], "所选岗位中还有没打完分的岗位，请先等打分完成再投递")
         self.assertEqual(payload["invalid_ids"], ["pending-without-history"])
         self.assertEqual(payload["already_sent_ids"], [])
         self.assertEqual(payload["not_ready_ids"], ["pending-without-history"])
+        self.assertEqual(payload["pending_ids"], ["pending-without-history"])
+        self.assertEqual(payload["blocked_ids"], [])
+
+    def test_web_api_deliver_reports_filtered_jobs_as_blocked_not_unscored(self):
+        # v67：已筛掉的岗位单独给“已筛掉或不符合评分要求”的提示，
+        # 不得再让人误以为只是还没打分。
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            db = get_db(base_dir / "data" / "bosshunter.db")
+            try:
+                insert_job(db, _job("filtered-job"))
+                update_job_status(db, "filtered-job", "filtered")
+            finally:
+                db.close()
+            server.set_base_dir(base_dir)
+
+            status, _, body = self._request(
+                "/api/workbench/deliver",
+                method="POST",
+                json_body={"job_ids": ["filtered-job"]},
+            )
+
+        self.assertTrue(status.startswith("409"), body)
+        payload = json.loads(body)
+        self.assertEqual(
+            payload["error"],
+            "所选岗位中有已筛掉或不符合评分要求的岗位，请先筛选出符合条件的岗位后再投递",
+        )
+        self.assertEqual(payload["invalid_ids"], ["filtered-job"])
+        self.assertEqual(payload["pending_ids"], [])
+        self.assertEqual(payload["blocked_ids"], ["filtered-job"])
+        self.assertEqual(payload["not_ready_ids"], ["filtered-job"])
+
+    def test_web_api_deliver_reports_mixed_pending_and_blocked_jobs(self):
+        # v67：两种情况混在一起时，两句原因都要点出来。
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            db = get_db(base_dir / "data" / "bosshunter.db")
+            try:
+                insert_job(db, _job("pending-job"))
+                insert_job(db, _job("rejected-job"))
+                update_job_status(db, "rejected-job", "rejected")
+            finally:
+                db.close()
+            server.set_base_dir(base_dir)
+
+            status, _, body = self._request(
+                "/api/workbench/deliver",
+                method="POST",
+                json_body={"job_ids": ["pending-job", "rejected-job"]},
+            )
+
+        self.assertTrue(status.startswith("409"), body)
+        payload = json.loads(body)
+        self.assertEqual(
+            payload["error"],
+            "所选岗位中有没打完分的岗位，也有已筛掉或不符合评分要求的岗位，请先处理好再投递",
+        )
+        self.assertEqual(payload["pending_ids"], ["pending-job"])
+        self.assertEqual(payload["blocked_ids"], ["rejected-job"])
 
     def test_web_api_direct_send_requires_a_retryable_greeting(self):
         with tempfile.TemporaryDirectory() as tmp:

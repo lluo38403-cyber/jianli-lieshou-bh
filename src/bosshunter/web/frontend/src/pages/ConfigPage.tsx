@@ -26,7 +26,7 @@ const BOSS_FILTER_OPTIONS = {
   experience: ['经验不限', '应届生', '1年以内', '1-3年', '3-5年', '5-10年', '10年以上', '在校生'],
   degree: ['学历不限', '大专', '本科', '硕士', '博士', '高中', '中专/中技', '初中及以下'],
   scale: ['0-20人', '20-99人', '100-499人', '500-999人', '1000-9999人', '10000人以上'],
-  salary: ['3K以下', '3-5K', '5-10K', '10-20K', '20-50K', '50K以上'],
+  // v67：工资下拉已删，只留“我想要的工资（千元）”范围输入。
 } as const
 
 export default function ConfigPage() {
@@ -440,12 +440,6 @@ export default function ConfigPage() {
                             {BOSS_FILTER_OPTIONS.job_type.map(option => <option key={option} value={option}>{option}</option>)}
                           </Select>
                         </Field>
-                        <Field label="工资范围">
-                          <Select value={Array.isArray(bossFilters.salary) ? bossFilters.salary[0] || '' : ''} onChange={event => updateBossFilter(search, 'salary', event.target.value, false)}>
-                            <option value="">不限</option>
-                            {BOSS_FILTER_OPTIONS.salary.map(option => <option key={option} value={option}>{option}</option>)}
-                          </Select>
-                        </Field>
                       </div>
                       {(['experience', 'degree', 'scale'] as const).map(key => {
                         const labels = { experience: '要几年经验', degree: '要什么学历', scale: '公司多大' }
@@ -663,7 +657,7 @@ export default function ConfigPage() {
                 aria-label="自定义固定打招呼文案"
                 value={config.profile?.fixed_greeting ?? ''}
                 onChange={event => updateConfig('profile.fixed_greeting', event.target.value)}
-                placeholder="您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！"
+                placeholder="您好，能和您沟通一下吗? 我对这个岗位很感兴趣!"
                 rows={3}
                 maxLength={300}
                 className="mt-1 w-full resize-y rounded-xl border border-card-border bg-surface px-3 py-2 text-sm text-foreground outline-none focus:border-primary"

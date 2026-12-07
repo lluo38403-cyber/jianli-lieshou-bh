@@ -149,6 +149,12 @@ AI_SERVICE_PRESETS: dict[str, dict[str, str]] = {
 
 AI_CREDENTIAL_FIELDS = ("api_key", "auth_token")
 
+# v67：自定义固定打招呼文案的默认文案。OLD_FIXED_GREETING 是 v67 之前
+# 的默认值：已保存的文案等于它（或没存）时算“没自定义过”，跟新默认
+# 走；只有用户自己改过的文案才原样保留（见 _normalize_config_sections）。
+OLD_FIXED_GREETING = "您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！"
+NEW_FIXED_GREETING = "您好，能和您沟通一下吗? 我对这个岗位很感兴趣!"
+
 
 DEFAULTS: dict[str, Any] = {
     "profile": {
@@ -159,7 +165,7 @@ DEFAULTS: dict[str, Any] = {
         "recruitment_type": "both",
         "greeting_preference": "",
         "ai_greeting_enabled": False,
-        "fixed_greeting": "您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！",
+        "fixed_greeting": NEW_FIXED_GREETING,
         "job_types": ["实习", "全职", "兼职"],
         "posted_days": 7,
         "salary_min": 0,
@@ -812,6 +818,14 @@ def _normalize_config_sections(config: dict[str, Any]) -> dict[str, Any]:
         if throttle_cfg.get("risk_tier", "standard") not in RISK_TIER_CHOICES:
             throttle_cfg["risk_tier"] = "standard"
 
+    # v67：固定打招呼默认文案换新。存量等于旧默认（或根本没存）的算
+    # “没自定义过”，跟新默认走；用户自己改过的文案原样保留不动。
+    profile_cfg = config.get("profile")
+    if isinstance(profile_cfg, dict):
+        fixed = str(profile_cfg.get("fixed_greeting") or "").strip()
+        if not fixed or fixed == OLD_FIXED_GREETING:
+            profile_cfg["fixed_greeting"] = NEW_FIXED_GREETING
+
     return remove_retired_collection_settings(config)
 
 
@@ -836,6 +850,13 @@ def remove_retired_collection_settings(config: dict[str, Any]) -> dict[str, Any]
     search.pop("target_count", None)
     if isinstance(search, dict):
         search.pop("city_yield_policy", None)
+        # v67 删掉的“工资范围”下拉（search.filters.salary）：只留
+        # profile.salary_min/max（千元）做薪资筛选。老 config.yaml 里
+        # 残留的下拉值在这里清掉，不让它再参与筛选、也不让它在升级
+        # 后幽灵生效；normalize_boss_search_filters 同样会丢掉它。
+        filters = search.get("filters")
+        if isinstance(filters, dict):
+            filters.pop("salary", None)
     platforms = config.get("platforms", {})
     for platform_config in platforms.values():
         if isinstance(platform_config, dict):
@@ -843,6 +864,9 @@ def remove_retired_collection_settings(config: dict[str, Any]) -> dict[str, Any]
             if isinstance(platform_search, dict):
                 platform_search.pop("target_count", None)
                 platform_search.pop("city_yield_policy", None)
+                platform_filters = platform_search.get("filters")
+                if isinstance(platform_filters, dict):
+                    platform_filters.pop("salary", None)
     return config
 
 

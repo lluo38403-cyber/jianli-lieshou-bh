@@ -3996,6 +3996,21 @@ def api_workbench_deliver():
 				if str(row["status"] or "") not in allowed_statuses
 				and str(row["status"] or "") not in completed_statuses
 			}
+			# v67：not_ready 里是两种完全不同的情况，别混成一句“尚未完成
+			# 评分筛选或确认”——用户会误以为只是还没打分。pending /
+			# scored（老数据里才有）是还没打出可投的结论；filtered /
+			# rejected / skipped 是已经打完分但被筛掉、不要了或已跳过。
+			pending_ids = {
+				str(row["id"])
+				for row in platform_rows
+				if str(row["status"] or "") in {"pending", "scored"}
+			}
+			blocked_ids = {
+				str(row["id"])
+				for row in platform_rows
+				if str(row["status"] or "") in {"filtered", "rejected", "skipped"}
+			}
+			other_not_ready_ids = not_ready_ids - pending_ids - blocked_ids
 			invalid_status_ids = [
 				job_id
 				for job_id in job_ids
@@ -4007,14 +4022,40 @@ def api_workbench_deliver():
 				elif missing_greeting_ids and not already_sent_ids and not not_ready_ids:
 					error = "所选岗位尚未生成招呼语，不能直接发送"
 				elif not_ready_ids and not already_sent_ids and not missing_greeting_ids:
-					error = "所选岗位尚未完成评分筛选或确认，暂不能投递"
+					if pending_ids and not blocked_ids and not other_not_ready_ids:
+						error = "所选岗位中还有没打完分的岗位，请先等打分完成再投递"
+					elif blocked_ids and not pending_ids and not other_not_ready_ids:
+						error = "所选岗位中有已筛掉或不符合评分要求的岗位，请先筛选出符合条件的岗位后再投递"
+					else:
+						parts = []
+						if pending_ids:
+							parts.append("没打完分的岗位")
+						if blocked_ids:
+							parts.append("已筛掉或不符合评分要求的岗位")
+						if other_not_ready_ids:
+							parts.append("还没准备好的岗位")
+						error = "所选岗位中有" + "，也有".join(parts) + "，请先处理好再投递"
 				else:
-					error = "所选岗位包含尚未准备好、缺少招呼语或已经投递的岗位，暂不能投递"
+					# 混合了多种原因：把实际有的原因都点出来，不再只说“尚未准备好”。
+					reasons = []
+					if already_sent_ids:
+						reasons.append("已经投递的岗位")
+					if missing_greeting_ids:
+						reasons.append("还没生成招呼语的岗位")
+					if pending_ids:
+						reasons.append("没打完分的岗位")
+					if blocked_ids:
+						reasons.append("已筛掉或不符合评分要求的岗位")
+					if other_not_ready_ids:
+						reasons.append("还没准备好的岗位")
+					error = "所选岗位中有" + "、".join(reasons) + "，请先处理好再投递"
 				return _json_response({
 					"error": error,
 					"invalid_ids": invalid_status_ids,
 					"already_sent_ids": [job_id for job_id in job_ids if job_id in already_sent_ids],
 					"not_ready_ids": [job_id for job_id in job_ids if job_id in not_ready_ids],
+					"pending_ids": [job_id for job_id in job_ids if job_id in pending_ids],
+					"blocked_ids": [job_id for job_id in job_ids if job_id in blocked_ids],
 					"missing_greeting_ids": [job_id for job_id in job_ids if job_id in missing_greeting_ids],
 				}, 409)
 

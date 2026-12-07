@@ -700,7 +700,7 @@ def _generate_with_token_retry(
 
 
 # AI 不可用 / 本地规则时的招呼语兜底：与配置默认值里的固定模板一致。
-DEFAULT_FIXED_GREETING = "您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！"
+DEFAULT_FIXED_GREETING = "您好，能和您沟通一下吗? 我对这个岗位很感兴趣!"
 
 
 def effective_greeting(config: dict, job: dict | None = None) -> str:

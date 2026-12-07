@@ -57,12 +57,13 @@ class BossCollectorUnitTests(TestCase):
         self.assertIn("{city_code}", SEARCH_URL)
 
     def test_boss_filters_are_encoded_from_known_options(self):
+        # v67：工资范围下拉已删，筛选里不再有 salary；薪资只走
+        # profile.salary_min/max（千元）做投递后过滤。
         query = parse_qs(build_boss_filter_query({
             "job_type": ["全职"],
             "experience": ["应届生", "1-3年"],
             "degree": ["本科"],
             "scale": ["100-499人"],
-            "salary": ["10-20K"],
             "industry": ["100001", "100002"],
         }))
 
@@ -70,8 +71,20 @@ class BossCollectorUnitTests(TestCase):
         self.assertEqual(query["experience"], ["102,104"])
         self.assertEqual(query["degree"], ["203"])
         self.assertEqual(query["scale"], ["303"])
-        self.assertEqual(query["salary"], ["405"])
+        self.assertNotIn("salary", query)
         self.assertEqual(query["industry"], ["100001,100002"])
+
+    def test_boss_filters_drop_retired_salary_value(self):
+        # v67：已保存的 filters.salary 不得再参与筛选、不得幽灵生效。
+        normalized = normalize_boss_search_filters({
+            "job_type": ["全职"],
+            "salary": ["10-20K"],
+        })
+        self.assertEqual(normalized, {"job_type": ["全职"]})
+        self.assertNotIn("salary", build_boss_filter_query({
+            "job_type": ["全职"],
+            "salary": ["10-20K"],
+        }))
 
     def test_job_types_use_boss_search_codes(self):
         for label, code in (("全职", "1901"), ("兼职", "1903"), ("实习", "1902")):

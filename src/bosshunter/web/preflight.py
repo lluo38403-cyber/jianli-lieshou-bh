@@ -37,7 +37,7 @@ VALID_MODES = {"full", "collect", "rescore", "monitor"}
 # /\/web\/user\/(?:login|\?ka=header-login)/i —— 只有登录页才算离线。
 # 绝不能再用 "/user/" 宽松子串：已登录用户停在个人中心页
 # https://www.zhipin.com/web/user/ 也会被误判掉线，写库后还会触发
-# 熔断停用该平台直到当天结束（v10 有意规则，见 db.record_platform_login_state）。
+# v67：登录态不再走熔断（见 db.record_platform_login_state）——掉线时投递本来就被预检拦住，熔断只由真实的连续投递失败触发。
 _BOSS_LOGIN_URL_RE = re.compile(r"/web/user/(?:login|\?ka=header-login)", re.IGNORECASE)
 
 
@@ -752,8 +752,8 @@ def refresh_platform_login_states(db, config: dict | None = None, result: dict |
 	"""跑一次浏览器诊断并把四平台登录态写入 platform_login_state。
 
 	供 preflight 接口与后台巡检共用。浏览器连不上时全部写 unknown
-	（不误标 logged_out、不触发熔断）；掉线写入时按 db.record_
-	platform_login_state 的联动暂停该平台当天任务。
+	（不误标 logged_out）；掉线只记登录态本身，不触发熔断（v67：
+	登录态不是投递失败，全新安装第一次检查就挂起当天是误触发）。
 	"""
 	from bosshunter.db import record_platform_login_state
 

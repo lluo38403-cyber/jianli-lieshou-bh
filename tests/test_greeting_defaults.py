@@ -22,3 +22,37 @@ def test_default_generation_skips_review_but_explicit_opt_in_survives(tmp_path):
     config['ai']['greeting_style_suggestions'] = True
     save_config(config, tmp_path / 'config.yaml')
     assert load_config(tmp_path / 'config.yaml')['ai']['greeting_style_suggestions'] is True
+
+
+NEW_FIXED_GREETING = "您好，能和您沟通一下吗? 我对这个岗位很感兴趣!"
+OLD_FIXED_GREETING = "您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！"
+
+
+def test_default_fixed_greeting_is_new_text_on_fresh_install(tmp_path):
+    # v67：新安装默认用新文案；greeter 的回落常量与配置默认值是同一句。
+    config = load_config(tmp_path / 'missing.yaml')
+    assert config['profile']['fixed_greeting'] == NEW_FIXED_GREETING
+    assert greeter.DEFAULT_FIXED_GREETING == NEW_FIXED_GREETING
+
+
+def test_old_default_fixed_greeting_is_migrated_to_new_text(tmp_path):
+    # v67：存量等于旧默认的算“没自定义过”，跟新默认走。
+    path = tmp_path / 'config.yaml'
+    path.write_text(
+        "profile:\n  fixed_greeting: '" + OLD_FIXED_GREETING + "'\n",
+        encoding='utf-8',
+    )
+    assert load_config(path)['profile']['fixed_greeting'] == NEW_FIXED_GREETING
+
+
+def test_custom_fixed_greeting_is_never_overwritten(tmp_path):
+    # v67：用户自己改过的文案原样保留，迁移只认旧默认那一句。
+    path = tmp_path / 'config.yaml'
+    path.write_text(
+        "profile:\n  fixed_greeting: '您好，我想了解这个岗位。方便聊聊吗？'\n",
+        encoding='utf-8',
+    )
+    assert (
+        load_config(path)['profile']['fixed_greeting']
+        == '您好，我想了解这个岗位。方便聊聊吗？'
+    )

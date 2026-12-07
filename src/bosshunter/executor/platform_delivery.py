@@ -213,7 +213,7 @@ def _micro_delay_range(throttle_config: dict) -> tuple[float, float]:
 
 
 def _record_logged_out(throttle_config: dict, platform: str, detail: str) -> None:
-    """投递中发现掉线时记一笔持久登录态（带熔断联动）。
+    """投递中发现掉线时记一笔持久登录态（只记登录态，不走熔断，v67）。
 
     只写库、不拦投递流程：记库失败（例如测试里没带 _db）时静默跳过。
     检测本身仍走 antibot 的 handle_page_risk（内含 detect_page_risk），

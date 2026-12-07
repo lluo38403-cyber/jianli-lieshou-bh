@@ -142,7 +142,7 @@ it('shows the smart greeting switch off by default and saves it with the config'
 })
 
 it('lets the user edit the fixed greeting and saves it with the config', async () => {
-  const DEFAULT_FIXED = '您好，我对贵公司的这个岗位很感兴趣，简历已附上，期待与您进一步沟通，谢谢！'
+  const DEFAULT_FIXED = '您好，能和您沟通一下吗? 我对这个岗位很感兴趣!'
   let saved: Record<string, any> = { profile: { ai_greeting_enabled: false, fixed_greeting: DEFAULT_FIXED }, throttle: {} }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     let body: unknown = {}
@@ -159,6 +159,8 @@ it('lets the user edit the fixed greeting and saves it with the config', async (
   expect(greetingSwitch.getAttribute('aria-checked')).toBe('false')
   const fixedInput = screen.getByLabelText('自定义固定打招呼文案') as HTMLTextAreaElement
   expect(fixedInput.value).toBe(DEFAULT_FIXED)
+  // v67：新默认文案同时是输入框的占位提示。
+  expect(fixedInput.placeholder).toBe(DEFAULT_FIXED)
   fireEvent.change(fixedInput, { target: { value: '您好，看到这个岗位很合适，想和您聊聊，谢谢！' } })
   fireEvent.click(screen.getByRole('button', { name: '保存' }))
   await screen.findByText('设置已经保存了')

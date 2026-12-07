@@ -1808,23 +1808,49 @@ def _breaker_end_of_today() -> str:
     )
 
 
+def _breaker_day_start_utc() -> str:
+    """今天本地 0 点换算成 UTC 时间戳（与 CURRENT_TIMESTAMP 同口径）。"""
+    local_midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return local_midnight.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def breaker_record_failure(
     conn: sqlite3.Connection, platform: str, max_failures: int = 3
 ) -> bool:
-    """Record one delivery failure. Returns True when this failure suspends the platform."""
+    """Record one delivery failure. Returns True when this failure suspends the platform.
+
+    计数只认当天的失败（v67）：上一条记录不是今天的（updated_at 早于
+    今天本地 0 点，或挂起时间已过期），计数从 0 开始，不让昨天的失败
+    数带到今天、攒够阈值就误触发熔断。
+    """
     platform = str(platform or "boss")
     try:
         limit = max(1, int(max_failures))
     except (TypeError, ValueError):
         limit = 3
     row = conn.execute(
-        "SELECT consecutive_failures, suspended_until FROM platform_breakers WHERE platform = ?",
+        "SELECT consecutive_failures, suspended_until, updated_at FROM platform_breakers WHERE platform = ?",
         (platform,),
     ).fetchone()
-    failures = int(row["consecutive_failures"] if row else 0) + 1
-    suspended = bool(row and row["suspended_until"] and str(row["suspended_until"]) > _breaker_local_now())
+    # 跨天/过期清零：updated_at 是 UTC 的 CURRENT_TIMESTAMP，拿今天
+    # 本地 0 点换算成 UTC 来比。
+    stale = False
+    if row:
+        if row["suspended_until"] and str(row["suspended_until"]) <= _breaker_local_now():
+            stale = True
+        elif not row["updated_at"] or str(row["updated_at"]) < _breaker_day_start_utc():
+            stale = True
+    failures = 1 if stale or not row else int(row["consecutive_failures"]) + 1
+    suspended = bool(
+        row
+        and not stale
+        and row["suspended_until"]
+        and str(row["suspended_until"]) > _breaker_local_now()
+    )
     newly_suspended = False
-    suspended_until = str(row["suspended_until"]) if row and row["suspended_until"] else None
+    suspended_until = (
+        str(row["suspended_until"]) if row and not stale and row["suspended_until"] else None
+    )
     if failures >= limit and not suspended:
         suspended_until = _breaker_end_of_today()
         newly_suspended = True
@@ -1955,21 +1981,18 @@ def record_platform_login_state(
     status: str,
     detail: str | None = None,
 ) -> None:
-    """记录一次平台登录态检查结果，并做熔断联动。
+    """记录一次平台登录态检查结果。
 
-    只在本次检查新发现掉线（上一次不是 logged_out）时才走一次熔断：
-    按现有 breaker 机制暂停该平台当天任务（breaker_record_failure，
-    max_failures=1，即一次掉线就挂起当天），不再另造暂停机制。
-    掉线期间的重复检查只刷新时间戳，不重复记熔断。
-    重新登录（logged_in）只更新登录态本身，不动熔断——熔断挂起的
-    当天任务按原有规则到当天结束才恢复，避免一次误判的登录态
-    把风控挂起悄悄清掉。
+    登录态本身只是“这个平台现在能不能投”的事实，不算投递失败：
+    掉线时投递本来就被预检拦住，不需要再走熔断。v67 之前这里在
+    新发现掉线时按 max_failures=1 记一次熔断——全新安装第一次
+    检查（之前从没登录过）也会直接挂起当天，零投递也会弹出
+    “连续失败触发了熔断”。熔断只由真实的连续投递失败触发
+    （见 antibot.CircuitBreaker，默认连败 3 次），登录态变化
+    不再碰熔断计数器。
     """
     platform = str(platform)
-    previous = get_platform_login_state(conn, platform)
     upsert_platform_login_state(conn, platform, status, detail)
-    if status == "logged_out" and previous.get("status") != "logged_out":
-        breaker_record_failure(conn, platform, max_failures=1)
 
 
 
