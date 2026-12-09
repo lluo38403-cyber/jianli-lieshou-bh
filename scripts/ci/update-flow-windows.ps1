@@ -492,9 +492,12 @@ function Get-DataTreeHash {
   # 每次启动都重写 pid/started_at、launched-browser.json 随浏览器启停
   # 改写，同样是运行时文件；v32 起的 window-geometry.json 在窗口
   # 首次被问到外框时落盘（失败更新重拉旧版会开窗，于是快照后出现）、
-  # desktop_shortcut_created 是桌面快捷方式标记，同属运行时文件）；
+  # desktop_shortcut_created 是桌面快捷方式标记，同属运行时文件；
+  # v69：v68 起的 panel-browser.json 与 launched-browser.json 同类——
+  # 面板浏览器每次拉起都重写 pid/port，失败更新重拉旧版必改写，不排除
+  # 就会误判 data/ 被动过（v69 update-flow retry-check 实测失败）；
   # config.yaml、update-cache（manifest+zip）都在内——失败的更新绝不能动它们。
-  $files = Get-ChildItem -Path $Dir -Recurse -File -Exclude '*.db', '*.db-journal', '*.db-wal', '*.db-shm', '*.log', '.instance.json', 'launched-browser.json', 'window-geometry.json', 'desktop_shortcut_created' -ErrorAction SilentlyContinue | Sort-Object FullName
+  $files = Get-ChildItem -Path $Dir -Recurse -File -Exclude '*.db', '*.db-journal', '*.db-wal', '*.db-shm', '*.log', '.instance.json', 'launched-browser.json', 'panel-browser.json', 'window-geometry.json', 'desktop_shortcut_created' -ErrorAction SilentlyContinue | Sort-Object FullName
   if (-not $files) { return '(empty)' }
   $lines = foreach ($f in $files) {
     "$($f.FullName)|$((Get-FileHash -Path $f.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash)"
