@@ -86,7 +86,7 @@ class StopLaunchedBrowserTests(unittest.TestCase):
         import bosshunter.browser.runtime as runtime
 
         profile = Path("C:/Users/x/.jianli-lieshou/browser-profile")
-        self._record(runtime, 1234, profile, 9222)
+        proc = self._record(runtime, 1234, profile, 9222)
         self.addCleanup(lambda: setattr(runtime, "_launched_browser", None))
         cmdline = (
             "C:/Chrome/chrome.exe --remote-debugging-port=9222 "
@@ -99,7 +99,8 @@ class StopLaunchedBrowserTests(unittest.TestCase):
             patch("bosshunter.browser.runtime._clear_browser_state"),
         ):
             self.assertTrue(runtime.stop_launched_browser())
-        kill.assert_called_once_with(1234, 10.0)
+        # v69：stop 把记录里的 Popen 句柄传给 _kill_process_tree（僵尸回收用）。
+        kill.assert_called_once_with(1234, 10.0, proc=proc)
 
     def test_does_not_kill_chrome_without_our_markers(self):
         import bosshunter.browser.runtime as runtime
@@ -159,7 +160,8 @@ class StopLaunchedBrowserTests(unittest.TestCase):
                 patch("bosshunter.browser.runtime._kill_process_tree", return_value=True) as kill,
             ):
                 self.assertTrue(runtime.stop_launched_browser())
-            kill.assert_called_once_with(777, 10.0)
+            # v69：state 文件记录没有 Popen 句柄，proc=None。
+            kill.assert_called_once_with(777, 10.0, proc=None)
             self.assertFalse((data_dir / runtime.BROWSER_STATE_FILENAME).exists())
 
 
@@ -229,7 +231,7 @@ class StartupCleanupTests(unittest.TestCase):
             self.assertTrue(
                 self.runtime.cleanup_stale_browser_resources(data_dir=self.data_dir, port=8686)
             )
-        kill.assert_called_once_with(777, 10.0)
+        kill.assert_called_once_with(777, 10.0, proc=None)
         self.assertFalse((self.data_dir / self.runtime.BROWSER_STATE_FILENAME).exists())
         self.assertFalse((self.data_dir / self.runtime.INSTANCE_FILENAME).exists())
 

@@ -452,6 +452,24 @@ def _is_port_available(host: str, port: int) -> bool:
     return True
 
 
+def _is_port_bindable_with_reuse(host: str, port: int) -> bool:
+    """True when binding with SO_REUSEADDR succeeds (v69 run4).
+
+    只用来区分“真有人在监听”和“刚死掉的 Chrome 留下的 TIME_WAIT”：
+    Linux 上 SO_REUSEADDR 绑不上正在监听的端口（EADDRINUSE），只
+    能绑 TIME_WAIT / 空闲端口；Chrome 自己的调试端口也是这么绑的，
+    所以 TIME_WAIT 端口新 Chrome 照样能用。Windows 上 SO_REUSEADDR
+    会抢正在监听的端口，绝不能用——调用方只在非 Windows 下调它。
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
 def _find_available_runtime_port(browser: dict[str, Any]) -> int | None:
     host = browser.get("proxy_host", "127.0.0.1")
     start_port = int(browser.get("proxy_port", 3456))
@@ -704,15 +722,40 @@ def launch_debuggable_browser(
                 stop_launched_browser(which="work")
     # 选端口：已在监听的外来实例，要可见就复用、要静默就跳过；
     # 没人监听的第一个空闲端口才是我们拉新实例的位置。
+    # v69：刚停掉旧实例时调试端口可能还被没死透的子进程占着（应答
+    # 不到、也绑不上），立刻判无端口会让一次切换白白失败；最多等
+    # 10 秒让端口释放出来再选——v68 的停旧要烧 10 秒才把这个问题
+    # 盖住，v69 停旧快了才暴露出来（T2b 实测：三个端口全被占着，
+    # launch 直接 False）。
+    # v69 run4 再修两处：① 应答的实例未必可见——刚停掉的无头实例还
+    # 在应答时不能当成可见实例复用（不拉新实例、也不写记录，调用方
+    # 以为切好了其实没浏览器）；只复用 UA 里没有 HeadlessChrome 的
+    # 真可见实例，无头应答当成还在释放、等它死透。② 没人应答但普
+    # 通 bind 失败的端口可能是 TIME_WAIT（刚死掉的 Chrome 的连接
+    # 还在内核里挂约 30 秒，没进程占着）：Linux 下 SO_REUSEADDR 能
+    # 绑上就说明是 TIME_WAIT，新 Chrome 照样能用，直接选它，别等
+    # 满 10 秒再失败；Windows 下 SO_REUSEADDR 会抢监听端口，不用。
     port: int | None = None
-    for candidate in ports:
-        if _chrome_debug_version(candidate) is not None:
-            if not want_headless:
-                return True
-            continue
-        if _is_port_available("127.0.0.1", candidate):
-            port = candidate
-            break
+    scan_deadline = time.time() + 10.0
+    while port is None:
+        for candidate in ports:
+            version = _chrome_debug_version(candidate)
+            if version is not None:
+                if not want_headless and "headlesschrome" not in str(
+                    version.get("User-Agent", "")
+                ).lower():
+                    return True
+                continue
+            if _is_port_available("127.0.0.1", candidate) or (
+                not _is_windows()
+                and _is_port_bindable_with_reuse("127.0.0.1", candidate)
+            ):
+                port = candidate
+                break
+        if port is None:
+            if time.time() >= scan_deadline:
+                break
+            time.sleep(0.5)
     if port is None:
         return False
     # diagnostics.py 在模块层 import 本模块，模块层反向 import 会循环；
@@ -915,6 +958,80 @@ def _proxy_on_foreign_browser(browser: dict[str, Any]) -> bool:
         return False
 
 
+def _proxy_on_our_browser(browser: dict[str, Any]) -> bool:
+    """True when the proxy provably talks to our own work browser (v69).
+
+    不看模式，只认端口：健康信息里的 chromePort 等于我们拉起的实例
+    的端口、且记录还活着。健康信息问不到 / 没给 chromePort / 我们
+    没拉过实例时返回 False——分不清就别动手（调用方走旧行为）。
+    """
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return False
+    if not isinstance(health, dict):
+        return False
+    actual = health.get("chromePort")
+    if actual is None:
+        return False
+    ours = _our_launched_record()
+    if ours is None or not _record_alive(ours):
+        return False
+    try:
+        return int(actual) == int(ours.get("port"))
+    except (TypeError, ValueError):
+        return False
+
+
+def _proxy_in_wanted_mode(browser: dict[str, Any], want_headless: bool) -> bool:
+    """True when the proxy is provably on a browser in the wanted mode (v69).
+
+    静默：代理必须连着我们自己的无头实例（连着外来可见浏览器不算
+    静默，宁可报失败）。可见：代理不能连着无头实例——我们新拉的
+    可见实例、或以前一样复用的外来可见实例都算；健康信息问不到时
+    不拦（一次检查抖动不该拖死一次切换），和 _verify_proxy_on_our_browser
+    同款宽容。无头与否认健康信息里的 browserProduct（无头 Chrome
+    报 HeadlessChrome/...），不是只看记录。
+    """
+    if want_headless:
+        return _proxy_on_our_browser_in_right_mode(browser, True)
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return True
+    if not isinstance(health, dict):
+        return True
+    product = str(health.get("browserProduct") or "")
+    if product and "headless" in product.lower():
+        return False
+    if _proxy_on_our_browser(browser):
+        return _proxy_on_our_browser_in_right_mode(browser, False)
+    return True
+
+
+def _proxy_in_proven_wrong_mode(browser: dict[str, Any], want_headless: bool) -> bool:
+    """True only when the proxy provably talks to a browser in the wrong mode (v69).
+
+    只认实证，不认推测：健康信息问不到 / 没给 browserProduct 时返回
+    False。可见要 headed：连着的 Chrome 报 HeadlessChrome/... 就是错
+    模式；静默要 headless：连着的 Chrome 报不含 Headless 的 product、
+    且知道它连在哪个端口（chromePort 在）时就是错模式。给 ensure_runtime
+    的重试兜底用——重试不许拉起，修不好模式，不能把“目标在”当成成功。
+    """
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return False
+    if not isinstance(health, dict):
+        return False
+    product = str(health.get("browserProduct") or "")
+    if not product:
+        return False
+    if want_headless:
+        return health.get("chromePort") is not None and "headless" not in product.lower()
+    return "headless" in product.lower()
+
+
 def _reconnect_runtime_to_our_port(browser: dict[str, Any]) -> None:
     """Restart the proxy with our work-browser port first in its scan (v68).
 
@@ -1091,14 +1208,28 @@ def _matches_our_browser_markers(cmdline: str, profile_dir: Any, port: Any) -> b
     return False
 
 
-def _kill_process_tree(pid: int, timeout: float = 10.0) -> bool:
+def _kill_process_tree(pid: int, timeout: float = 10.0, proc: Any | None = None) -> bool:
     """Kill a pid and its descendants; True when it is gone afterwards.
 
     Windows：taskkill /PID /T /F（只认这一个 PID 的树）；POSIX：先
     SIGTERM 整进程组（拉起时 start_new_session），等几秒、超时再
     SIGKILL。失败只记日志、不抛异常。
+
+    v69：proc（Popen 句柄）传进来时用 proc.poll() 判断死活——子进程
+    死后没人 reap 会留僵尸，os.kill(pid, 0) 仍报“活着”，旧代码会把
+    两段等待都烧满（各 10 秒）再误报失败；poll() 会收掉僵尸，死活
+    判断才准。没传 proc 时行为与以前一致。
     """
-    if not _pid_alive(pid):
+
+    def _alive() -> bool:
+        if proc is not None:
+            try:
+                return proc.poll() is None
+            except Exception:
+                pass
+        return _pid_alive(pid)
+
+    if not _alive():
         return True
     try:
         if _is_windows():
@@ -1120,9 +1251,9 @@ def _kill_process_tree(pid: int, timeout: float = 10.0) -> bool:
                 except OSError as exc:
                     _logger.warning("_kill_process_tree: terminate 失败（pid=%s）：%s", pid, exc)
             deadline = time.time() + max(0.0, float(timeout))
-            while _pid_alive(pid) and time.time() < deadline:
+            while _alive() and time.time() < deadline:
                 time.sleep(0.2)
-            if _pid_alive(pid):
+            if _alive():
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
@@ -1134,9 +1265,15 @@ def _kill_process_tree(pid: int, timeout: float = 10.0) -> bool:
         _logger.warning("_kill_process_tree: 停进程失败（pid=%s）：%s", pid, exc)
         return False
     deadline = time.time() + max(0.0, float(timeout))
-    while _pid_alive(pid) and time.time() < deadline:
+    while _alive() and time.time() < deadline:
         time.sleep(0.2)
-    return not _pid_alive(pid)
+    if proc is not None:
+        # 刚杀掉的子进程可能是僵尸：wait() 收掉它，poll() 才报已死。
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    return not _alive()
 
 
 def _record_launched_browser(
@@ -1267,7 +1404,7 @@ def stop_launched_browser(
             )
             ok = False
             continue
-        if not _kill_process_tree(pid, timeout):
+        if not _kill_process_tree(pid, timeout, proc=cand.get("proc")):
             _logger.warning("stop_launched_browser: pid=%s 没能停掉", pid)
             ok = False
     if skipped:
@@ -1493,6 +1630,33 @@ def shutdown_browser_resources(timeout: float = 10.0) -> bool:
     return ok
 
 
+def _relaunch_for_mode(
+    browser: dict[str, Any],
+    target_url: str | None,
+    headless: bool | None,
+    want_headless: bool,
+    wait_seconds: float,
+) -> bool:
+    """Stop our work browser and relaunch it in the wanted mode (v69).
+
+    launch_debuggable_browser 自己会判断：我们的实例在跑、模式不
+    对就先停掉再按新模式重拉（同一配置目录，登录态不丢）。重拉后
+    重起一次代理（我们的新端口排在扫描最前面），再轮询核对代理实
+    际连上的模式——旧实例还没死透、代理一时还连着它时多等一会儿，
+    等满 wait_seconds 还核对不上才报失败，不谎称已切换。
+    """
+    if not launch_debuggable_browser(browser, target_url=target_url, headless=headless):
+        return False
+    _reconnect_runtime_to_our_port(browser)
+    deadline = time.time() + max(0.0, float(wait_seconds))
+    while True:
+        if runtime_targets(browser) is not None and _proxy_in_wanted_mode(browser, want_headless):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None, headless: bool | None = None) -> bool:
     """Ensure the local Browser Runtime is ready for page operations.
 
@@ -1511,8 +1675,26 @@ def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 1
     browser = get_browser_config(config)
     if browser.get("runtime") != "builtin" or not browser.get("auto_start_proxy", True):
         return False
+    # v69：第一次失败时代理已经连着我们自己的实例、只是模式不对——
+    # 重试不许拉起，也修不好模式，别让重试的旧行为（目标在就返回
+    # True）把一次模式切换失败谎报成成功。模式对 / 分不清时照旧重试。
+    want_headless = headless if headless is not None else get_desired_headless(config)
+    if (
+        runtime_targets(browser) is not None
+        and _proxy_on_our_browser(browser)
+        and not _proxy_on_our_browser_in_right_mode(browser, want_headless)
+    ):
+        return False
     time.sleep(3)
-    return _ensure_runtime_attempt(config, wait_seconds, False, None, headless)
+    if not _ensure_runtime_attempt(config, wait_seconds, False, None, headless):
+        return False
+    # v69：重试不许拉起，模式修不好——重试成功也可能是旧行为（目标在
+    # 就返回 True）把一次模式切换失败谎报成成功；代理已证明连着错模
+    # 式的浏览器时，照实报失败。健康信息不明时不拦（重试的慢启动
+    # 恢复不受影响）。
+    if _proxy_in_proven_wrong_mode(browser, want_headless):
+        return False
+    return True
 
 
 def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None, headless: bool | None = None) -> bool:
@@ -1532,10 +1714,21 @@ def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: 
             # （重）拉流程。健康信息问不到时不折腾——目标已经在，
             # 代理是通的，按旧行为直接用；检测模式不许拉起时也不动。
             _reconnect_runtime_to_our_port(browser)
+        elif allow_launch and not _task_no_relaunch and _proxy_on_our_browser(browser):
+            # v69：代理连着我们自己的实例、但模式不对——停旧实例、按
+            # 要的模式重拉（与 launch_debuggable_browser 同款逻辑，
+            # 同一配置目录，登录态不丢），再核对实际模式；核对不上
+            # 就报失败，不再直接 return True。检测模式
+            # （allow_launch=False）绝不拉起；任务跑着时
+            # （_task_no_relaunch）不重拉，改模式等任务结束再切。
+            if _relaunch_for_mode(browser, target_url, headless, want_headless, wait_seconds):
+                set_browser_config(browser)
+                return True
+            return False
         else:
             # 可见模式：沿用旧行为，代理连着什么就用什么。静默模式
-            # 下健康信息不明（或检测模式不许拉起）时也一样：目标已
-            # 经在，代理是通的，不折腾。
+            # 下健康信息不明（或检测模式不许拉起、任务跑着）时也一
+            # 样：目标已经在，代理是通的，不折腾。
             if _task_no_relaunch:
                 _task_browser_was_up = True
             set_browser_config(browser)

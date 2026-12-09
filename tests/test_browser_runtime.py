@@ -216,7 +216,10 @@ class BrowserRuntimeManagerTests(unittest.TestCase):
                 result = ensure_runtime({"browser": {"auto_start_proxy": True}}, wait_seconds=0)
                 self.assertEqual(result, ready is not None)
                 if ready is None:
-                    self.assertEqual(runtime_targets.call_count, 4)
+                    # v69：第一次失败后 ensure_runtime 多探一次 targets（重试
+                    # 守卫：目标已在、代理连着自己实例但模式不对时直接报失败，
+                    # 不进重试），所以是 5 次不是 4 次。
+                    self.assertEqual(runtime_targets.call_count, 5)
                     sleep.assert_called_once_with(3)
                 else:
                     self.assertEqual(runtime_targets.call_count, 2)

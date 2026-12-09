@@ -23,6 +23,14 @@ def _live_version():
     return {"Browser": "Chrome/138.0", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc"}
 
 
+def _headless_version():
+    return {
+        "Browser": "Chrome/159.0.8154.6",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc",
+    }
+
+
 class LaunchDebuggableBrowserTests(unittest.TestCase):
     def _patches(self, testcase):
         profile_tmp = tempfile.TemporaryDirectory()
@@ -36,12 +44,18 @@ class LaunchDebuggableBrowserTests(unittest.TestCase):
                   return_value=Path(profile_tmp.name) / "profile"),
             patch("bosshunter.browser.diagnostics.discover_browsers",
                   return_value={"chrome": "C:/Chrome/chrome.exe", "edge": None}),
+            # v69 run4：TIME_WAIT 识别用的 SO_REUSEADDR 探测，默认
+            # False（端口真占着时不放行）；要测的用例自己改
+            # testcase._reuse_mock。
+            patch("bosshunter.browser.runtime._is_port_bindable_with_reuse",
+                  return_value=False),
         ]
         mocks = [p.start() for p in patches]
         for p in patches:
             testcase.addCleanup(p.stop)
-        # 返回顺序与 patches 列表一致：sleep, popen, debug_version, port, profile, discover
-        return mocks
+        testcase._reuse_mock = mocks[-1]
+        # 返回顺序与 patches 列表一致（前 6 个）：sleep, popen, debug_version, port, profile, discover
+        return mocks[:6]
 
     def test_returns_true_without_spawning_when_debug_port_already_live(self):
         _sleep, popen, debug_version, _port, _profile, _discover = self._patches(self)
@@ -136,6 +150,81 @@ class LaunchDebuggableBrowserTests(unittest.TestCase):
             debug_version.return_value = None
             self.assertFalse(launch_debuggable_browser(_config()))
         popen.assert_called_once()
+
+    def test_retries_port_scan_when_ports_release_after_stop(self):
+        _sleep, popen, debug_version, port_available, _profile, _discover = self._patches(self)
+        import bosshunter.browser.runtime as rt
+        from bosshunter.browser.runtime import launch_debuggable_browser
+
+        # v69：刚停掉旧实例时三个调试端口可能还被没死透的子进程占着
+        # （应答不到、也绑不上），前两轮扫描全占着、第三轮才释放——
+        # 必须等到端口释放再拉新实例，而不是立刻报 False（T2b 实测
+        # 就是这么失败的）。sleep 已 mock，真实时间不流逝。
+        rt._launched_browser = None
+        debug_version.side_effect = [None] * 7 + [_live_version()]
+        port_available.side_effect = [False] * 6 + [True]
+        self.assertTrue(launch_debuggable_browser(_config()))
+        popen.assert_called_once()
+        argv = popen.call_args.args[0]
+        self.assertIn("--remote-debugging-port=9222", argv)
+
+    def test_returns_false_when_ports_never_release(self):
+        _sleep, popen, debug_version, port_available, _profile, _discover = self._patches(self)
+        import bosshunter.browser.runtime as rt
+        from bosshunter.browser.runtime import launch_debuggable_browser
+
+        # v69：端口 10 秒都不释放就照实报失败，不无限等。假时钟让
+        # 10 秒的扫描重试立刻走完。
+        rt._launched_browser = None
+        clock = {"t": 1000.0}
+
+        def _fake_time():
+            clock["t"] += 1.0
+            return clock["t"]
+
+        with patch("bosshunter.browser.runtime.time.time", side_effect=_fake_time):
+            debug_version.return_value = None
+            port_available.return_value = False
+            self.assertFalse(launch_debuggable_browser(_config()))
+        popen.assert_not_called()
+
+    def test_headed_request_does_not_reuse_headless_answerer(self):
+        _sleep, popen, debug_version, _port, _profile, _discover = self._patches(self)
+        import bosshunter.browser.runtime as rt
+        from bosshunter.browser.runtime import launch_debuggable_browser
+
+        # v69 run4：刚停掉的无头实例还在应答时，不能把它当成可见实例
+        # 复用（旧代码直接 return True，不拉新实例、也不写记录，调用
+        # 方以为切好了其实没浏览器）。必须等它死透；10 秒还没死就照
+        # 实报失败，不谎称成功。假时钟让 10 秒扫描立刻走完。
+        rt._launched_browser = None
+        clock = {"t": 1000.0}
+
+        def _fake_time():
+            clock["t"] += 1.0
+            return clock["t"]
+
+        with patch("bosshunter.browser.runtime.time.time", side_effect=_fake_time):
+            debug_version.return_value = _headless_version()
+            self.assertFalse(launch_debuggable_browser(_config(), headless=False))
+        popen.assert_not_called()
+
+    def test_timewait_port_used_when_reuse_bindable(self):
+        _sleep, popen, debug_version, port_available, _profile, _discover = self._patches(self)
+        import bosshunter.browser.runtime as rt
+        from bosshunter.browser.runtime import launch_debuggable_browser
+
+        # v69 run4：刚死掉的 Chrome 留下的 TIME_WAIT 端口没进程占着、
+        # 不应答，普通 bind 也失败，但 SO_REUSEADDR 能绑上、新 Chrome
+        # 照样能用——直接选它，别等满 10 秒再失败。
+        rt._launched_browser = None
+        debug_version.side_effect = [None, None, None, None, _live_version()]
+        port_available.return_value = False
+        self._reuse_mock.return_value = True
+        self.assertTrue(launch_debuggable_browser(_config()))
+        popen.assert_called_once()
+        argv = popen.call_args.args[0]
+        self.assertIn("--remote-debugging-port=9222", argv)
 
 
 class EnsureRuntimeLaunchTests(unittest.TestCase):

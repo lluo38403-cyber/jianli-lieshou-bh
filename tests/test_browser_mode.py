@@ -9,7 +9,10 @@ Chrome is launched anywhere in this file.
 
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -166,6 +169,9 @@ class PanelSplitTests(unittest.TestCase):
 
 class DesiredModeTests(unittest.TestCase):
     def test_desired_headless_follows_config_switch(self):
+        # v69：先撤掉进程内覆盖——别的测试文件可能留下了开关状态，
+        # 本用例只验“按配置现算”，不依赖执行顺序。
+        set_desired_headless(None)
         self.assertTrue(get_desired_headless({"ui": {"show_delivery_browser": False}}))
         self.assertFalse(get_desired_headless({"ui": {"show_delivery_browser": True}}))
 
@@ -392,6 +398,233 @@ class CaptchaHeadlessTests(unittest.TestCase):
         # The relaunched job fails as captcha (its tab died); the next
         # jobs continue in the visible browser.
         self.assertEqual(result, "captcha")
+
+
+class EnsureRuntimeRealPathTests(unittest.TestCase):
+    """v69: the real ensure_runtime path — _relaunch_work_browser NOT mocked.
+
+    Only the process/IO boundary is faked (proxy /health + /targets, our
+    launch record, the Chrome launch itself). The branch logic in
+    _ensure_runtime_attempt, _relaunch_for_mode and the ensure_runtime
+    retry guard all run for real — this is the path the old 28 tests
+    never exercised, and the one the v68 GUI tests proved broken (switch
+    reported success while the browser stayed in the old mode).
+    """
+
+    def setUp(self):
+        import bosshunter.browser.runtime as rt
+
+        self.rt = rt
+        # Fake world: what our record says vs what the proxy reports.
+        self.world = {
+            "record": {"pid": 111, "port": 9222, "headless": True, "proc": _alive_proc()},
+            "health_port": 9222,
+            "health_product": "HeadlessChrome/159.0.0.0",
+            "targets": True,
+        }
+        self.launches = []
+        self.launch_mode = "flip"  # "flip" | "stuck-proxy" | "fail"
+        self._patchers = []
+
+        def _targets(browser=None):
+            return [{"targetId": "t"}] if self.world["targets"] else None
+
+        def _health(config=None):
+            return {
+                "runtime": "bosshunter",
+                "status": "ok",
+                "chromePort": self.world["health_port"],
+                "browserProduct": self.world["health_product"],
+            }
+
+        def _record():
+            rec = self.world["record"]
+            return dict(rec) if rec is not None else None
+
+        def _launch(browser=None, target_url=None, headless=None):
+            self.launches.append(headless)
+            if self.launch_mode == "fail":
+                return False
+            want = headless if headless is not None else True
+            if self.launch_mode == "stuck-proxy":
+                # New visible instance on a new port, but the proxy is
+                # still stuck on the old headless one.
+                self.world["record"] = {"pid": 222, "port": 9229, "headless": False, "proc": _alive_proc()}
+                return True
+            self.world["record"] = {"pid": 111, "port": 9222, "headless": bool(want), "proc": _alive_proc()}
+            self.world["health_port"] = 9222
+            self.world["health_product"] = "HeadlessChrome/159.0.0.0" if want else "Chrome/159.0.8154.6"
+            return True
+
+        for target, value in [
+            ("bosshunter.browser.runtime.runtime_targets", _targets),
+            ("bosshunter.browser.runtime.runtime_health", _health),
+            ("bosshunter.browser.runtime._our_launched_record", _record),
+            ("bosshunter.browser.runtime.launch_debuggable_browser", _launch),
+            ("bosshunter.browser.runtime._reconnect_runtime_to_our_port", Mock()),
+            ("bosshunter.browser.runtime.time.sleep", Mock()),
+        ]:
+            p = patch(target, value)
+            p.start()
+            self._patchers.append(p)
+        p = patch.object(rt, "_task_no_relaunch", False)
+        p.start()
+        self._patchers.append(p)
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        from bosshunter.browser import set_show_browser
+        from bosshunter.browser.runtime import set_desired_headless
+
+        set_show_browser(False)
+        set_desired_headless(None)
+
+    def _status(self):
+        rec = self.world["record"]
+        if rec is None:
+            return {"running": False, "headless": None, "port": None}
+        return {"running": True, "headless": bool(rec["headless"]), "port": rec["port"]}
+
+    def test_request_mode_silent_to_visible_relaunches_for_real(self):
+        # T2 at unit level: the switch must really relaunch, not just
+        # report applied=True while the browser stays headless.
+        with patch("bosshunter.browser.get_work_browser_status", side_effect=lambda: self._status()):
+            result = request_browser_mode(True)
+        self.assertTrue(result["applied"])
+        self.assertEqual(self.launches, [False])
+        self.assertFalse(self.world["record"]["headless"])
+        self.assertEqual(self.world["health_product"], "Chrome/159.0.8154.6")
+
+    def test_request_mode_visible_to_silent_relaunches_for_real(self):
+        self.world["record"]["headless"] = False
+        self.world["health_product"] = "Chrome/159.0.8154.6"
+        with patch("bosshunter.browser.get_work_browser_status", side_effect=lambda: self._status()):
+            result = request_browser_mode(False)
+        self.assertTrue(result["applied"])
+        self.assertEqual(self.launches, [True])
+        self.assertTrue(self.world["record"]["headless"])
+        self.assertEqual(self.world["health_product"], "HeadlessChrome/159.0.0.0")
+
+    def test_visible_reuses_foreign_browser_without_relaunch(self):
+        from bosshunter.browser.runtime import ensure_runtime
+
+        self.world["record"] = None
+        self.world["health_port"] = 9222
+        self.world["health_product"] = "Chrome/159.0.8154.6"
+        self.assertTrue(ensure_runtime(_CONFIG, headless=False))
+        self.assertEqual(self.launches, [])
+
+    def test_detection_mode_never_relaunches_on_wrong_mode(self):
+        from bosshunter.browser.runtime import ensure_runtime
+
+        self.assertTrue(ensure_runtime(_CONFIG, headless=False, allow_launch=False))
+        self.assertEqual(self.launches, [])
+
+    def test_no_relaunch_during_task_keeps_running_mode(self):
+        from bosshunter.browser.runtime import ensure_runtime
+
+        with patch.object(self.rt, "_task_no_relaunch", True):
+            self.assertTrue(ensure_runtime(_CONFIG, headless=False))
+        self.assertEqual(self.launches, [])
+
+    def test_failed_relaunch_reports_failure_not_success(self):
+        from bosshunter.browser.runtime import ensure_runtime
+
+        self.launch_mode = "fail"
+        self.assertFalse(ensure_runtime(_CONFIG, headless=False))
+        self.assertEqual(self.launches, [False])
+        self.assertTrue(self.world["record"]["headless"])
+
+    def test_visible_switch_fails_when_proxy_stays_on_headless(self):
+        # Stop failed / proxy stuck on the old headless instance: the
+        # relaunch poll times out and even the retry must not report
+        # success just because targets exist.
+        from bosshunter.browser.runtime import ensure_runtime
+
+        self.launch_mode = "stuck-proxy"
+        self.assertFalse(ensure_runtime(_CONFIG, headless=False, wait_seconds=0))
+        self.assertEqual(self.launches, [False])
+
+
+class StopLaunchedBrowserRealTests(unittest.TestCase):
+    """v69: stop really stops a real process (zombie-reaping fix).
+
+    Old _kill_process_tree judged liveness with os.kill(pid, 0), which
+    still reports a zombie as alive — both waits burned full timeout and
+    the stop was misreported as failed. With the Popen handle, poll()
+    reaps the zombie and the verdict is True within ~1s.
+    """
+
+    def test_kill_process_tree_reaps_zombie_child_fast(self):
+        from bosshunter.browser.runtime import _kill_process_tree
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            started = time.time()
+            self.assertTrue(_kill_process_tree(proc.pid, timeout=5, proc=proc))
+            self.assertLess(time.time() - started, 8.0)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def test_kill_process_tree_sigterm_ignored_still_dies(self):
+        from bosshunter.browser.runtime import _kill_process_tree
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self.assertTrue(_kill_process_tree(proc.pid, timeout=1, proc=proc))
+            self.assertIsNotNone(proc.poll())
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def test_stop_launched_browser_stops_real_record(self):
+        import bosshunter.browser.runtime as rt
+
+        profile = "/tmp/v69-stop-test-profile"
+        port = 19399
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)",
+             f"--user-data-dir={profile}", f"--remote-debugging-port={port}"],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        old_record = rt._launched_browser
+        try:
+            rt._launched_browser = {
+                "pid": proc.pid, "port": port, "profile_dir": profile,
+                "proc": proc, "headless": True,
+            }
+            with (
+                patch("bosshunter.browser.runtime._read_browser_state", return_value=None),
+                patch("bosshunter.browser.runtime._clear_browser_state"),
+            ):
+                self.assertTrue(rt.stop_launched_browser(which="work", timeout=5))
+            self.assertIsNotNone(proc.poll())
+        finally:
+            rt._launched_browser = old_record
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

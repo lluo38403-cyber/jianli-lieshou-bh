@@ -215,9 +215,15 @@ def check_chrome_connection() -> dict | None:
     return _client().health()
 
 
-def get_page_targets() -> list[dict]:
-    """Get page targets from Browser Runtime."""
-    if not _ready():
+def get_page_targets(headless: bool | None = None) -> list[dict]:
+    """Get page targets from Browser Runtime.
+
+    headless：本次要的浏览器模式（None=按开关现算）。去登录强制可见
+    时传 False——open_platform_tab 已经把浏览器切成可见了，后续的
+    targets 复核绝不能再按开关把它切回静默（v69 run5/T3 实测：复核
+    里的 _ready() 没传模式，刚切好的可见实例立刻被切回无头）。
+    """
+    if not _ready(headless=headless):
         return []
     return _client().targets()
 
@@ -395,9 +401,13 @@ def minimize_tab(target_id: str) -> bool:
     return _client().minimize(target_id)
 
 
-def activate_tab(target_id: str) -> bool:
-    """Bring a tab (and its window) to the front."""
-    if not _ready():
+def activate_tab(target_id: str, headless: bool | None = None) -> bool:
+    """Bring a tab (and its window) to the front.
+
+    headless：同 get_page_targets——去登录传 False，免得切前台时又
+    把刚切好的可见浏览器按开关切回静默。
+    """
+    if not _ready(headless=headless):
         return False
     return _client().activate(target_id)
 
@@ -448,8 +458,11 @@ def _chrome_port_check() -> dict[str, Any]:
         return {"port_mismatch": False, "chrome_port": None}
 
 
-def _verify_tab_visible(target_id: str, attempts: int = 3, delay: float = 0.3) -> bool:
+def _verify_tab_visible(target_id: str, attempts: int = 3, delay: float = 0.3, headless: bool | None = None) -> bool:
     """Confirm the tab shows up in the runtime's fresh target list.
+
+    headless：同 get_page_targets——去登录传 False，复核不能把刚切
+    好的可见浏览器按开关切回静默（v69 run5/T3 实测教训）。
 
     v55 图1：去登录以前只凭 Target.createTarget 的返回值就报成功——
     代理一旦连的是另一个 Chrome 实例（浏览器重启、端口被别的实例
@@ -459,7 +472,7 @@ def _verify_tab_visible(target_id: str, attempts: int = 3, delay: float = 0.3) -
     """
     for _ in range(attempts):
         try:
-            targets = get_page_targets()
+            targets = get_page_targets(headless=headless)
         except Exception:
             targets = []
         if any(str(target.get("targetId") or "") == target_id for target in targets if isinstance(target, dict)):
@@ -496,7 +509,7 @@ def open_platform_tab(url: str) -> dict[str, Any]:
             "reused_tab": False,
             "message": "浏览器没连上：工作浏览器没启动起来，再点一次试试。",
         }
-    for target in get_page_targets():
+    for target in get_page_targets(headless=False):
         target_url = str(target.get("url") or "")
         target_id = str(target.get("targetId") or "")
         if not target_id or not _same_site_host(target_url, url):
@@ -507,9 +520,9 @@ def open_platform_tab(url: str) -> dict[str, Any]:
         if _normalize_url(target_url) != _normalize_url(url) and target_path not in ("", "/"):
             continue
         if _normalize_url(target_url) != _normalize_url(url):
-            navigate(target_id, url)
-        activate_tab(target_id)
-        if not _verify_tab_visible(target_id):
+            navigate(target_id, url, headless=False)
+        activate_tab(target_id, headless=False)
+        if not _verify_tab_visible(target_id, headless=False):
             return {
                 "target_id": None,
                 "browser_started": not was_up,
@@ -537,7 +550,7 @@ def open_platform_tab(url: str) -> dict[str, Any]:
             "verified": False,
             "message": "浏览器没连上：工作浏览器没启动起来，再点一次试试。",
         }
-    if not _verify_tab_visible(target_id):
+    if not _verify_tab_visible(target_id, headless=False):
         return {
             "target_id": None,
             "browser_started": not was_up,
@@ -563,9 +576,13 @@ def close_tab(target_id: str) -> bool:
     return _client().close_tab(target_id)
 
 
-def navigate(target_id: str, url: str) -> bool:
-    """Navigate a tab to a URL."""
-    if not _ready():
+def navigate(target_id: str, url: str, headless: bool | None = None) -> bool:
+    """Navigate a tab to a URL.
+
+    headless：同 get_page_targets——去登录传 False，免得导航时又把
+    刚切好的可见浏览器按开关切回静默。
+    """
+    if not _ready(headless=headless):
         return False
     return _client().navigate(target_id, url)
 

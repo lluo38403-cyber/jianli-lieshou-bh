@@ -292,6 +292,26 @@ class OpenPlatformTabTests(unittest.TestCase):
     @patch("bosshunter.browser.RuntimeClient")
     @patch("bosshunter.browser.ensure_runtime")
     @patch("bosshunter.browser.runtime_targets")
+    def test_open_platform_tab_keeps_visible_mode_through_verification(self, runtime_targets, ensure_runtime, client_cls):
+        # v69 run5/T3：去登录把浏览器切成可见后，复核用的 get_page_targets /
+        # _verify_tab_visible 里的 _ready() 没传模式，按开关又把它切回静默
+        # ——用户永远看不到登录页。这里断言：整次调用里每一次 ensure_runtime
+        # 都必须带 headless=False，绝不能出现默认（None）或 True。
+        runtime_targets.return_value = [{"targetId": "x", "url": "https://example.com"}]
+        browser = self._setup(ensure_runtime, client_cls, targets=[])
+
+        result = browser.open_platform_tab(self._BOSS_LOGIN)
+
+        self.assertEqual(result["target_id"], "t-new")
+        self.assertTrue(result["verified"])
+        self.assertGreaterEqual(ensure_runtime.call_count, 2)
+        for call in ensure_runtime.call_args_list:
+            self.assertIn("headless", call.kwargs)
+            self.assertFalse(call.kwargs["headless"], call)
+
+    @patch("bosshunter.browser.RuntimeClient")
+    @patch("bosshunter.browser.ensure_runtime")
+    @patch("bosshunter.browser.runtime_targets")
     def test_opens_new_tab_when_browser_already_up(self, runtime_targets, ensure_runtime, client_cls):
         runtime_targets.return_value = [{"targetId": "x", "url": "https://example.com"}]
         browser = self._setup(ensure_runtime, client_cls, targets=[])
