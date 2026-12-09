@@ -48,6 +48,34 @@ _launched_browser: dict[str, Any] | None = None
 _task_no_relaunch: bool = False
 _task_browser_was_up: bool = False
 
+# v68：工作浏览器期望的运行模式（进程内覆盖，facade 的开关写这里）。
+# None = 没人显式置过，按配置 ui.show_delivery_browser 现算；
+# True = 静默无窗口（--headless=new），False = 可见窗口。
+_DESIRED_HEADLESS: bool | None = None
+
+
+def set_desired_headless(value: bool | None) -> None:
+    """Set the desired work-browser mode override (v68).
+
+    facade 的“显示浏览器”开关拨动时调：开 → False（可见），
+    关 → True（静默无窗口）。None = 撤掉覆盖，回配置现算。
+    """
+    global _DESIRED_HEADLESS
+    _DESIRED_HEADLESS = None if value is None else bool(value)
+
+
+def get_desired_headless(config: dict[str, Any] | None = None) -> bool:
+    """Return whether the work browser should run headless (v68).
+
+    显式覆盖优先；否则看配置 ui.show_delivery_browser（默认关 →
+    静默）。配置里没有 ui 段时也默认静默——任务默认后台跑。
+    """
+    if _DESIRED_HEADLESS is not None:
+        return _DESIRED_HEADLESS
+    source = config if isinstance(config, dict) else {}
+    ui = source.get("ui") if isinstance(source.get("ui"), dict) else {}
+    return not bool(ui.get("show_delivery_browser", False))
+
 
 def set_task_browser_no_relaunch(active: bool) -> None:
     """Set whether a running task may relaunch the work browser.
@@ -102,6 +130,10 @@ def ensure_local_no_proxy() -> None:
 
 
 BROWSER_STATE_FILENAME = "launched-browser.json"
+# v68：面板 --app 窗口与工作浏览器拆成两个 Chrome 实例后，面板实例
+# 另记一个 state 文件——共用一个文件会互相覆盖，退出清理就可能
+# 把面板当成工作浏览器杀掉（或反过来）。
+PANEL_STATE_FILENAME = "panel-browser.json"
 INSTANCE_FILENAME = ".instance.json"
 
 # data/ 目录显式指定（run_server 起服务时调 set_data_dir 设为
@@ -159,8 +191,10 @@ def _state_file_enabled(data_dir: str | Path | None = None) -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def _browser_state_path(data_dir: str | Path | None = None) -> Path:
-    return get_data_dir(data_dir) / BROWSER_STATE_FILENAME
+def _browser_state_path(
+    data_dir: str | Path | None = None, state_filename: str = BROWSER_STATE_FILENAME
+) -> Path:
+    return get_data_dir(data_dir) / state_filename
 
 
 def _instance_path(data_dir: str | Path | None = None) -> Path:
@@ -461,6 +495,40 @@ def get_browser_profile_dir() -> Path:
     return Path.home() / ".jianli-lieshou" / "browser-profile"
 
 
+def get_panel_profile_dir() -> Path:
+    """Return the dedicated profile dir for the panel --app window (v68).
+
+    v68 起面板与工作浏览器是两个 Chrome 实例，不能再共用一个配置
+    目录（Chrome 会锁目录，第二个实例根本起不来——起来的那个会
+    直接把窗口交接给已在跑的实例，--headless 参数也被吞掉）。
+    面板用自己的目录；工作浏览器继续用 browser-profile，登录态
+    零迁移。面板在这个目录里只存三项小状态（新手引导完成、跳过
+    更新版本、面准备地址），换目录只会让它们重置一次。
+    """
+    override = os.environ.get("BOSSHUNTER_PANEL_PROFILE_DIR")
+    if override:
+        return Path(os.path.expandvars(override))
+    return Path.home() / ".jianli-lieshou" / "panel-profile"
+
+
+def pick_panel_debug_port(config: dict[str, Any] | None = None) -> int | None:
+    """Return the debug port for the panel --app instance (v68).
+
+    与工作浏览器的 chrome_ports 完全分开（默认 [9233, 9243, 9253]），
+    这样 cdp-proxy（只扫 chrome_ports）永远连不到面板实例，只连
+    工作浏览器。已在监听的端口优先复用，否则第一个空闲端口。
+    """
+    browser = get_browser_config(config)
+    ports = [int(port) for port in browser.get("panel_ports", [9233, 9243, 9253])]
+    for port in ports:
+        if _chrome_debug_version(port) is not None:
+            return port
+    for port in ports:
+        if _is_port_available("127.0.0.1", port):
+            return port
+    return None
+
+
 def pick_chrome_debug_port(config: dict[str, Any] | None = None) -> int | None:
     """Return the debug port our browser instance should use (v27).
 
@@ -509,6 +577,13 @@ _CHROME_UI_LANG_ARGS = ["--lang=zh-CN"]
 # 浏览器参数拦不住它，但代理模式是最常见的干扰来源，先把这条路断掉。
 _CHROME_NO_PROXY_ARGS = ["--no-proxy-server"]
 
+# v68：静默模式的启动参数。--headless=new 是新版无头模式：没有窗口、
+# 不进任务栏、不抢焦点，但同一个 --user-data-dir 下的登录态（cookie、
+# 本地存储）和 CDP 调试端口都照常工作——静默任务照样能继承“去登录”
+# 保存的账号。模式是启动时定的，改模式必须重拉浏览器（见
+# launch_debuggable_browser），运行中改不了。
+_HEADLESS_ARGS = ["--headless=new"]
+
 
 def _launch_kwargs() -> dict[str, Any]:
     """Detached-process kwargs shared by the proxy and the browser launch.
@@ -535,7 +610,45 @@ def _launch_kwargs() -> dict[str, Any]:
     return kwargs
 
 
-def launch_debuggable_browser(config: dict[str, Any] | None = None, target_url: str | None = None) -> bool:
+def _our_launched_record() -> dict[str, Any] | None:
+    """Return our recorded work-browser launch (memory first, else state file)."""
+    if _launched_browser is not None:
+        return _launched_browser
+    return _read_browser_state()
+
+
+def _record_alive(record: dict[str, Any] | None) -> bool:
+    """True when the recorded Chrome is still our process (pid + cmdline).
+
+    本进程拉起的（有 Popen 句柄）：poll() 一下就够了，不用再跑
+    PowerShell 查命令行——热路径（每 5 秒守望、每次显隐决策）都
+    走这里，贵不得。只有 state 文件里的记录（别的进程拉的、或本
+    进程重启后）才按 PID 查命令行核对标记。
+    """
+    if not isinstance(record, dict):
+        return False
+    proc = record.get("proc")
+    if proc is not None:
+        try:
+            return proc.poll() is None
+        except Exception:
+            pass
+    pid = record.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not _pid_alive(pid):
+        return False
+    info = _process_info(pid)
+    if info is None:
+        return False
+    return _matches_our_browser_markers(
+        info.get("cmdline") or "", record.get("profile_dir"), record.get("port")
+    )
+
+
+def launch_debuggable_browser(
+    config: dict[str, Any] | None = None,
+    target_url: str | None = None,
+    headless: bool | None = None,
+) -> bool:
     """Launch the selected browser with a debug port when nothing debuggable is up.
 
     先看配置的 chrome_ports 有没有已经在监听的调试端口（用户自己拉的
@@ -553,19 +666,55 @@ def launch_debuggable_browser(config: dict[str, Any] | None = None, target_url: 
     这参数除了让 Chrome 顶上挂一条“您使用的是不受支持的命令行标记”
     警告，什么都没多做。起始页也不用 about:blank，改成一句中文说明，
     免得空闲时一张白屏晾在那里。
+
+    v68 headless：headless=True 时加 --headless=new 拉无窗口实例
+    （同一 --user-data-dir，登录态照常保留）；False 时拉可见窗口。
+    headless=None 时按 get_desired_headless(config) 现算（开关关 →
+    静默）。模式是启动时定的：我们自己拉的实例在跑、模式不对就
+    先停掉再按新模式重拉（同一配置目录，登录态不丢）；外来实例
+    占着端口时，要可见就复用它（旧行为），要静默就换下一个空闲
+    端口拉自己的（绝不在别人的可见浏览器里静默跑任务）。
     """
     browser = get_browser_config(config)
     if browser.get("runtime") != "builtin" or not browser.get("auto_start_proxy", True):
         return False
     if not browser.get("auto_launch_browser", True):
         return False
-    # v27：端口选择走 pick_chrome_debug_port，与 --app 窗口共用同一
-    # 个 pick（已在监听的端口优先复用，否则第一个空闲端口）。
-    port = pick_chrome_debug_port(config)
+    want_headless = headless if headless is not None else get_desired_headless(config)
+    ports = [int(port) for port in browser.get("chrome_ports", [9222, 9229, 9333])]
+    # v68：我们自己拉的实例还在——模式对就复用，不对就停掉重拉。
+    ours = _our_launched_record()
+    if ours is not None and _record_alive(ours):
+        try:
+            our_port = int(ours.get("port"))
+        except (TypeError, ValueError):
+            our_port = None
+        if our_port is not None:
+            if _chrome_debug_version(our_port) is None:
+                # 还在启动中：等它应答，别另起一个抢同一个配置目录。
+                deadline = time.time() + 15.0
+                while _chrome_debug_version(our_port) is None and time.time() < deadline:
+                    time.sleep(0.5)
+            if _chrome_debug_version(our_port) is not None:
+                if bool(ours.get("headless", False)) == want_headless:
+                    return True
+                stop_launched_browser(which="work")
+            else:
+                # 一直不应答：当成僵死的实例停掉，再拉新的。
+                stop_launched_browser(which="work")
+    # 选端口：已在监听的外来实例，要可见就复用、要静默就跳过；
+    # 没人监听的第一个空闲端口才是我们拉新实例的位置。
+    port: int | None = None
+    for candidate in ports:
+        if _chrome_debug_version(candidate) is not None:
+            if not want_headless:
+                return True
+            continue
+        if _is_port_available("127.0.0.1", candidate):
+            port = candidate
+            break
     if port is None:
         return False
-    if _chrome_debug_version(port) is not None:
-        return True
     # diagnostics.py 在模块层 import 本模块，模块层反向 import 会循环；
     # 调用时两边都已加载完成，函数内 import 安全。
     from bosshunter.browser.diagnostics import resolve_browser_executable
@@ -580,27 +729,34 @@ def launch_debuggable_browser(config: dict[str, Any] | None = None, target_url: 
     except OSError:
         return False
     start_page = target_url if isinstance(target_url, str) and target_url.startswith(("http://", "https://")) else _AUTOMATION_START_PAGE
+    args = [
+        executable,
+        *_CHROME_UI_LANG_ARGS,
+        *_CHROME_NO_PROXY_ARGS,
+    ]
+    if want_headless:
+        args.extend(_HEADLESS_ARGS)
+    args.extend(
+        [
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            start_page,
+        ]
+    )
     try:
         proc = subprocess.Popen(
-            [
-                executable,
-                *_CHROME_UI_LANG_ARGS,
-                *_CHROME_NO_PROXY_ARGS,
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={profile_dir}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                start_page,
-            ],
+            args,
             **_launch_kwargs(),
         )
     except OSError:
         return False
-    # 记下我们拉起的这个 Chrome（PID + 配置目录 + 调试端口）：正常
-    # 退出时 shutdown_browser_resources 按这条记录停它；进程被强杀
+    # 记下我们拉起的这个 Chrome（PID + 配置目录 + 调试端口 + 模式）：
+    # 正常退出时 shutdown_browser_resources 按这条记录停它；进程被强杀
     # 后下次启动按落盘的 state 文件清它。端口已在监听时提前 return
     # True 的那个 Chrome 不是我们拉的，不记、不碰。
-    _record_launched_browser(proc, profile_dir, port, executable)
+    _record_launched_browser(proc, profile_dir, port, executable, headless=want_headless)
     deadline = time.time() + 15.0
     while True:
         if _chrome_debug_version(port) is not None:
@@ -689,6 +845,145 @@ def stop_runtime(timeout: float = 10.0) -> bool:
     except Exception as exc:
         _logger.warning("stop_runtime: 停 runtime 进程失败：%s", exc)
         return False
+
+
+def get_work_browser_status() -> dict[str, Any]:
+    """Return the live state of our work-browser instance (v68).
+
+    {"running": bool, "headless": bool | None, "port": int | None} ——
+    running 只认我们自己拉的实例（记录 + 进程活着 + 调试端口应答）；
+    外来实例不算我们的，headless/port 为 None。
+    """
+    record = _our_launched_record()
+    if record is None or not _record_alive(record):
+        return {"running": False, "headless": None, "port": None}
+    try:
+        port = int(record.get("port"))
+    except (TypeError, ValueError):
+        return {"running": False, "headless": None, "port": None}
+    return {"running": True, "headless": bool(record.get("headless", False)), "port": port}
+
+
+def _proxy_on_our_browser_in_right_mode(browser: dict[str, Any], want_headless: bool) -> bool:
+    """True when the proxy is already on our work browser in the desired mode.
+
+    want_headless 是本次调用要的模式（显式传入的 headless 优先于
+    全局开关覆盖）：去登录强制可见时，静默的实例就算“模式不对”，
+    不能直接复用、必须重拉。
+    """
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return False
+    if not isinstance(health, dict):
+        return False
+    ours = _our_launched_record()
+    if ours is None or not _record_alive(ours):
+        return False
+    try:
+        if int(health.get("chromePort")) != int(ours.get("port")):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return bool(ours.get("headless", False)) == bool(want_headless)
+
+
+def _proxy_on_foreign_browser(browser: dict[str, Any]) -> bool:
+    """True only when the proxy provably talks to a foreign Chrome (v68).
+
+    健康信息问不到 / 没给 chromePort / 我们没拉过实例时返回 False：
+    分不清就别折腾一个已经通着的代理——_proxy_on_our_browser_in_right_mode
+    在这几种情况也返回 False，但那是“没法证明是我们”，不是“证明是
+    别人的”，不能拿它当重起代理的理由（否则每次健康抖动都多一次重起，
+    检测模式还会被逼着拉起 runtime）。
+    """
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return False
+    if not isinstance(health, dict):
+        return False
+    actual = health.get("chromePort")
+    if actual is None:
+        return False
+    ours = _our_launched_record()
+    if ours is None or not _record_alive(ours):
+        return True
+    try:
+        return int(actual) != int(ours.get("port"))
+    except (TypeError, ValueError):
+        return False
+
+
+def _reconnect_runtime_to_our_port(browser: dict[str, Any]) -> None:
+    """Restart the proxy with our work-browser port first in its scan (v68).
+
+    只在静默模式下代理连上了外来实例时用：代理按 BOSSHUNTER_CHROME_PORTS
+    的顺序扫端口，外来实例占了前面的端口就一直连错。把我们的端口排到
+    最前面再重起代理，下次连接就落在我们自己的实例上。代理不是本进程
+    拉的（别的 exe 实例在用）时 stop/start 是空操作，改不了顺序——
+    那种情况调用方靠事后核对端口发现并报失败，不静默跑错地方。
+    """
+    ours = _our_launched_record()
+    target_port: int | None = None
+    if ours is not None and _record_alive(ours):
+        try:
+            target_port = int(ours.get("port"))
+        except (TypeError, ValueError):
+            target_port = None
+    if target_port is None:
+        ports = [int(port) for port in browser.get("chrome_ports", [9222, 9229, 9333])]
+        for candidate in ports:
+            if _is_port_available("127.0.0.1", candidate):
+                target_port = candidate
+                break
+    if target_port is None:
+        return
+    ports = [int(port) for port in browser.get("chrome_ports", [9222, 9229, 9333])]
+    browser["chrome_ports"] = [target_port] + [port for port in ports if port != target_port]
+    try:
+        stop_runtime()
+    except Exception:
+        pass
+    node = check_node_available()
+    if node.get("available"):
+        try:
+            start_runtime(browser, str(node.get("executable") or "node"))
+        except Exception as exc:
+            _logger.warning("_reconnect_runtime_to_our_port: 重起 runtime 失败：%s", exc)
+
+
+def _verify_proxy_on_our_browser(browser: dict[str, Any], want_headless: bool) -> bool:
+    """After (re)launch, confirm the proxy really talks to our instance (v68).
+
+    静默模式才较真：代理连着外来实例时任务会在别人的可见浏览器里跑，
+    等于静默失效——宁可报失败也不静默跑错。可见模式沿用旧行为（复用
+    外来实例也行），不拦。问不到健康信息时也不拦，免得一次检查抖动
+    拖死任务。
+    """
+    if not want_headless:
+        return True
+    try:
+        health = runtime_health(browser)
+    except Exception:
+        return True
+    if not isinstance(health, dict):
+        return True
+    actual = health.get("chromePort")
+    ours = _our_launched_record()
+    if ours is None or actual is None:
+        return True
+    try:
+        if int(actual) != int(ours.get("port")):
+            _logger.warning(
+                "代理连的 Chrome 端口是 %s，我们的实例在 %s：静默任务不启动",
+                actual,
+                ours.get("port"),
+            )
+            return False
+    except (TypeError, ValueError):
+        return True
+    return True
 
 
 def _wait_for_targets(browser: dict[str, Any], wait_seconds: float) -> bool:
@@ -844,8 +1139,22 @@ def _kill_process_tree(pid: int, timeout: float = 10.0) -> bool:
     return not _pid_alive(pid)
 
 
-def _record_launched_browser(proc: subprocess.Popen, profile_dir: Path, port: int, executable: str) -> None:
-    """Remember a Chrome we launched ourselves (memory + state file)."""
+def _record_launched_browser(
+    proc: subprocess.Popen,
+    profile_dir: Path,
+    port: int,
+    executable: str,
+    headless: bool = False,
+    state_filename: str = BROWSER_STATE_FILENAME,
+) -> None:
+    """Remember a Chrome we launched ourselves (memory + state file).
+
+    v68：headless 记进记录——模式切换靠它判断当前实例是不是要的
+    模式；state_filename 区分工作浏览器（launched-browser.json）与
+    面板（panel-browser.json），两个实例各记各的、互不覆盖。面板
+    实例只记 state 文件，不进 _launched_browser 内存（那是工作
+    浏览器的记录，stop_launched_browser 默认只停工作浏览器）。
+    """
     global _launched_browser
     record = {
         "pid": proc.pid,
@@ -853,12 +1162,14 @@ def _record_launched_browser(proc: subprocess.Popen, profile_dir: Path, port: in
         "profile_dir": str(profile_dir),
         "port": int(port),
         "proc": proc,
+        "headless": bool(headless),
     }
-    _launched_browser = record
+    if state_filename == BROWSER_STATE_FILENAME:
+        _launched_browser = record
     if not _state_file_enabled():
         return
     try:
-        path = _browser_state_path()
+        path = _browser_state_path(state_filename=state_filename)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {key: value for key, value in record.items() if key != "proc"}
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -866,9 +1177,11 @@ def _record_launched_browser(proc: subprocess.Popen, profile_dir: Path, port: in
         _logger.warning("_record_launched_browser: 写 state 文件失败：%s", exc)
 
 
-def _read_browser_state(data_dir: str | Path | None = None) -> dict[str, Any] | None:
+def _read_browser_state(
+    data_dir: str | Path | None = None, state_filename: str = BROWSER_STATE_FILENAME
+) -> dict[str, Any] | None:
     try:
-        path = _browser_state_path(data_dir)
+        path = _browser_state_path(data_dir, state_filename)
         if not path.is_file():
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -877,22 +1190,31 @@ def _read_browser_state(data_dir: str | Path | None = None) -> dict[str, Any] | 
         return None
 
 
-def _clear_browser_state(data_dir: str | Path | None = None) -> None:
+def _clear_browser_state(
+    data_dir: str | Path | None = None, state_filename: str = BROWSER_STATE_FILENAME
+) -> None:
     try:
-        path = _browser_state_path(data_dir)
+        path = _browser_state_path(data_dir, state_filename)
         if path.is_file():
             path.unlink()
     except OSError:
         pass
 
 
-def stop_launched_browser(timeout: float = 10.0, exclude_pid: int | None = None) -> bool:
+def stop_launched_browser(
+    timeout: float = 10.0, exclude_pid: int | None = None, which: str = "all"
+) -> bool:
     """Stop the automation Chrome we launched ourselves, nothing else.
 
-    候选只来自两处：本进程的 _launched_browser 记录、落盘的 state
-    文件。动手前先按 PID 查命令行，含专用配置目录或调试端口才杀；
-    命令行对不上（PID 被复用、或根本不是我们的 Chrome）就跳过、
-    只记日志。幂等：没拉起过、已经退了、重复调用都返回 True。
+    候选只来自几处：本进程的 _launched_browser 记录（只记工作浏览
+    器）、落盘的 state 文件（工作浏览器 launched-browser.json、面
+    板 panel-browser.json）。动手前先按 PID 查命令行，含专用配置
+    目录或调试端口才杀；命令行对不上（PID 被复用、或根本不是我们
+    的 Chrome）就跳过、只记日志。幂等：没拉起过、已经退了、重复调
+    用都返回 True。
+    which（v68）：'work' 只停工作浏览器，'panel' 只停面板实例，
+    'all'（默认）两个都停。模式切换只停工作浏览器——面板绝不能
+    跟着一起关；正常退出两个都停。
     exclude_pid（v30）：本次启动刚拉起的浏览器不杀——复用分支先拉
     了启动页、再停旧服务、再跑残留清理，清理走到这里时启动页 Chrome
     已在记录里；不排除就把它当残留杀掉（v29 启动页只活 2.75 秒的
@@ -901,14 +1223,22 @@ def stop_launched_browser(timeout: float = 10.0, exclude_pid: int | None = None)
     """
     global _launched_browser
     candidates: list[dict[str, Any]] = []
-    if _launched_browser is not None:
-        candidates.append(_launched_browser)
-    state = _read_browser_state()
-    if state and all(state.get("pid") != cand.get("pid") for cand in candidates):
-        candidates.append(state)
-    _launched_browser = None
+    state_files: list[str] = []
+    if which in ("all", "work"):
+        if _launched_browser is not None:
+            candidates.append(_launched_browser)
+        state_files.append(BROWSER_STATE_FILENAME)
+    if which in ("all", "panel"):
+        state_files.append(PANEL_STATE_FILENAME)
+    for state_filename in state_files:
+        state = _read_browser_state(state_filename=state_filename)
+        if state and all(state.get("pid") != cand.get("pid") for cand in candidates):
+            candidates.append(state)
+    if which in ("all", "work"):
+        _launched_browser = None
     if not candidates:
-        _clear_browser_state()
+        for state_filename in state_files:
+            _clear_browser_state(state_filename=state_filename)
         return True
     ok = True
     skipped: list[dict[str, Any]] = []
@@ -947,11 +1277,13 @@ def stop_launched_browser(timeout: float = 10.0, exclude_pid: int | None = None)
             if cand.get("proc") is not None:
                 _launched_browser = cand
                 break
-        state_now = _read_browser_state()
-        if state_now is None or state_now.get("pid") != exclude_pid:
-            _clear_browser_state()
+        for state_filename in state_files:
+            state_now = _read_browser_state(state_filename=state_filename)
+            if state_now is None or state_now.get("pid") != exclude_pid:
+                _clear_browser_state(state_filename=state_filename)
         return ok
-    _clear_browser_state()
+    for state_filename in state_files:
+        _clear_browser_state(state_filename=state_filename)
     return ok
 
 
@@ -1087,9 +1419,13 @@ def cleanup_stale_browser_resources(data_dir: str | Path | None = None, port: in
         target = Path(install_dir)
     elif getattr(sys, "frozen", False):
         target = Path(sys.executable).resolve().parent
+    # v68：工作浏览器与面板各记一个 state 文件，两个都要看——任一
+    # 个有残留都算有证据，才扫安装目录。
     _state_now = _read_browser_state(resolved)
+    _panel_state_now = _read_browser_state(resolved, PANEL_STATE_FILENAME)
     had_browser_state = (
         (_state_now is not None and _state_now.get("pid") != exclude_pid)
+        or (_panel_state_now is not None and _panel_state_now.get("pid") != exclude_pid)
         or (_launched_browser is not None and _launched_browser.get("pid") != exclude_pid)
     )
     # v35：没证据就别扫安装目录——正常退出后实例文件与浏览器
@@ -1157,7 +1493,7 @@ def shutdown_browser_resources(timeout: float = 10.0) -> bool:
     return ok
 
 
-def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None) -> bool:
+def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None, headless: bool | None = None) -> bool:
     """Ensure the local Browser Runtime is ready for page operations.
 
     启动连接失败时自动重试一次（重试间隔 3 秒），重试仍失败才返回错误；
@@ -1167,25 +1503,43 @@ def ensure_runtime(config: dict[str, Any] | None = None, wait_seconds: float = 1
     （后台巡检、检测用）；重试那次也不再重复拉起，刚拉起的浏览器还在启动中。
     target_url：需要拉起时直接打开的目标页（去登录的登录页）；不给时
     才用 data: 说明起始页兜底。
+    headless（v68）：本次要的浏览器模式，True=静默无窗口，False=可见；
+    None 时按开关/配置现算。去登录传 False 强制可见。
     """
-    if _ensure_runtime_attempt(config, wait_seconds, allow_launch, target_url):
+    if _ensure_runtime_attempt(config, wait_seconds, allow_launch, target_url, headless):
         return True
     browser = get_browser_config(config)
     if browser.get("runtime") != "builtin" or not browser.get("auto_start_proxy", True):
         return False
     time.sleep(3)
-    return _ensure_runtime_attempt(config, wait_seconds, False)
+    return _ensure_runtime_attempt(config, wait_seconds, False, None, headless)
 
 
-def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None) -> bool:
+def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: float = 15.0, allow_launch: bool = True, target_url: str | None = None, headless: bool | None = None) -> bool:
     """One attempt to bring the local Browser Runtime up."""
     global _task_browser_was_up
     browser = get_browser_config(config)
+    want_headless = headless if headless is not None else get_desired_headless(config)
     if runtime_targets(browser) is not None:
-        if _task_no_relaunch:
-            _task_browser_was_up = True
-        set_browser_config(browser)
-        return True
+        if _proxy_on_our_browser_in_right_mode(browser, want_headless):
+            if _task_no_relaunch:
+                _task_browser_was_up = True
+            set_browser_config(browser)
+            return True
+        if want_headless and allow_launch and _proxy_on_foreign_browser(browser):
+            # v68：代理确实连着外来实例：静默必须跑在自己的无头实例
+            # 里，先把代理的扫描顺序调成我们的端口在先，再往下走
+            # （重）拉流程。健康信息问不到时不折腾——目标已经在，
+            # 代理是通的，按旧行为直接用；检测模式不许拉起时也不动。
+            _reconnect_runtime_to_our_port(browser)
+        else:
+            # 可见模式：沿用旧行为，代理连着什么就用什么。静默模式
+            # 下健康信息不明（或检测模式不许拉起）时也一样：目标已
+            # 经在，代理是通的，不折腾。
+            if _task_no_relaunch:
+                _task_browser_was_up = True
+            set_browser_config(browser)
+            return True
     if browser.get("runtime") != "builtin":
         return False
     if not browser.get("auto_start_proxy", True):
@@ -1224,16 +1578,33 @@ def _ensure_runtime_attempt(config: dict[str, Any] | None = None, wait_seconds: 
     if _wait_for_targets(browser, first_wait):
         if _task_no_relaunch:
             _task_browser_was_up = True
-        return True
+        if want_headless and _proxy_on_foreign_browser(browser):
+            # v68：代理确实连上了外来实例：静默不能跑在别人浏览器里
+            # ——调顺序、重起代理，再往下拉自己的实例（下面 launch
+            # 那支会处理，拉完再核对一次）。健康信息问不到时不折腾，
+            # 目标已经在，代理是通的。
+            _reconnect_runtime_to_our_port(browser)
+        else:
+            return True
     if _task_no_relaunch and _task_browser_was_up:
         # v61：任务进行中浏览器没了（用户关了窗口，或 Chrome 自己退了），
         # 不要重新拉起——任务会干净停下并告诉用户浏览器已被关闭；去登录
         # 等任务外操作不受影响（那时 _task_no_relaunch 是 False）。
         return False
-    if launch_debuggable_browser(browser, target_url=target_url):
+    if launch_debuggable_browser(browser, target_url=target_url, headless=headless):
         if _task_no_relaunch:
             _task_browser_was_up = True
-        return _wait_for_targets(browser, wait_seconds)
+        if not _wait_for_targets(browser, wait_seconds):
+            return False
+        if want_headless and _proxy_on_foreign_browser(browser):
+            # v68：代理在拉起前就连上了外来实例，缓存的连接不会自己换
+            # 地方——重起一次代理（我们的实例已在，新代理按顺序先连它），
+            # 再核对一次。健康信息问不到时不折腾：刚拉起的实例在，
+            # 目标也在。
+            _reconnect_runtime_to_our_port(browser)
+            if not _wait_for_targets(browser, wait_seconds):
+                return False
+        return _verify_proxy_on_our_browser(browser, want_headless)
     return False
 
 
@@ -1243,7 +1614,12 @@ __all__ = [
     "get_runtime_url",
     "get_runtime_script_path",
     "get_browser_profile_dir",
+    "get_panel_profile_dir",
     "pick_chrome_debug_port",
+    "pick_panel_debug_port",
+    "set_desired_headless",
+    "get_desired_headless",
+    "get_work_browser_status",
     "launch_debuggable_browser",
     "check_node_available",
     "runtime_health",

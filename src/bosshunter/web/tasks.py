@@ -12,13 +12,15 @@ from uuid import uuid4
 
 from bosshunter.browser import (
 	activate_work_browser,
+	apply_pending_browser_mode,
+	ensure_browser_mode_for_task,
 	get_show_browser,
 	close_work_tabs,
 	minimize_work_browser,
-	set_show_browser,
 )
 from bosshunter.browser.runtime import set_task_browser_no_relaunch
 from bosshunter.browser.ownership import browser_execution
+from bosshunter.user_errors import format_user_error, sanitize_user_log_line
 from contextlib import nullcontext
 from copy import deepcopy
 
@@ -78,13 +80,16 @@ class WorkbenchTask:
     context: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def snapshot(self) -> dict:
+        # v68：面板上只展示用户友好的中文——error 与日志行在出快照
+        # 前再过一遍净化，兜底拦住漏网的原始报错/堆栈（写入方已经
+        # 净化过一次，这里是第二道防线）。
         return {
             "id": self.id,
             "mode": self.mode,
             "label": self.label,
             "status": self.status,
-            "logs": list(self.logs),
-            "error": self.error,
+            "logs": [sanitize_user_log_line(line) for line in self.logs],
+            "error": format_user_error(self.error) if self.error else None,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "deadline_at": self.deadline_at,
@@ -362,6 +367,8 @@ class WorkbenchTaskRunner:
         拦不住，只能靠定期收拾；开关中途切换也靠它在 5 秒内生效。
         验证码等待期间 minimize_work_browser 自己会跳过（不藏验证
         页）。任何异常都吞掉——守望绝不能把任务拖死。
+        v68：静默无窗口模式下最小化/置前都是空操作，守望线程每 5 秒
+        只做一次便宜的模式判断就回去睡，不会把浏览器拉出来。
         """
         while True:
             time.sleep(5)
@@ -395,11 +402,16 @@ class WorkbenchTaskRunner:
         # 的 greet 任务就是这样被拖死的（mock 在请求返回时就撤了，执行
         # 器 import 必须在那之前完成）。
         if task.mode in {"full", "collect", "monitor", "deliver"}:
+            # v68：任务开始先保证浏览器在配置要的模式里——上次“去登录”
+            # 强制可见后还留在可见模式时，在这里重拉回静默，任务全程
+            # 不弹窗；模式已经对就什么都不做。重拉失败时任务直接按
+            # “浏览器没连上”失败，不进执行器里再失败一次。
             # v61: 任务进行中用户关了工作浏览器就别再拉起来（见
             # runtime.set_task_browser_no_relaunch）；结束时在 finally
             # 里复位。
+            if not ensure_browser_mode_for_task(config):
+                raise RuntimeError("浏览器没连上：工作浏览器没按要的模式启动起来，再试一次。")
             set_task_browser_no_relaunch(True)
-            set_show_browser(bool((config.get("ui") or {}).get("show_delivery_browser", False)))
             timer = Timer(0.5, _apply_startup_browser_visibility)
             timer.daemon = True
             timer.start()
@@ -429,19 +441,21 @@ class WorkbenchTaskRunner:
                     task.error = None
                 else:
                     task.status = "failed"
-                    task.error = str(exc)
+                    # v68：面板上不展示原始报错——先翻成一句中文再存。
+                    task.error = format_user_error(str(exc))
                 task.updated_at = datetime.now().isoformat(timespec="seconds")
         finally:
-            # v59 图3：任务结束把开关全局复位回默认关，免得下个任务
-            # 沿用上个任务的开关值。
+            # v68：开关是浏览器模式（配置是事实来源），任务结束不再像
+            # v59 那样把全局复位回关——下个任务开始时按配置重设。
+            # 任务跑着时拨的开关只记了目标模式，在这里补应用（模式不
+            # 一致就重拉一次）。已被 force_stop 接管的旧跑不动新任务
+            # 的标签、flag 和模式。
             if task.mode in {"full", "collect", "monitor", "deliver"}:
                 # v61：开关还关着（后台静默）时，任务结束就把工作
                 # 标签关掉——BOSS 窗口不再留在任务栏；开关开着是
-                # 用户要看，不动。只关工作标签不杀进程：面板
-                # --app 窗口和工作浏览器是同一个 Chrome 实例（v27），杀
-                # 进程会把面板也关掉。已被 force_stop 接管的旧跑
-                # 不动新任务的标签和 flag。关标签失败也不影响
-                # 任务收尾。先读开关值再复位。
+                # 用户要看，不动。只关工作标签不杀进程：进程要留着
+                # 给后台巡检查登录态、下个任务启动也快。关标签失败
+                # 也不影响任务收尾。先读开关值再应用待切换的模式。
                 with self._lock:
                     current = self._generations.get(task.id) == generation
                 if current:
@@ -451,7 +465,10 @@ class WorkbenchTaskRunner:
                     except Exception:
                         pass
                     set_task_browser_no_relaunch(False)
-                set_show_browser(False)
+                    try:
+                        apply_pending_browser_mode(config)
+                    except Exception:
+                        pass
             with self._lock:
                 timer = self._deadline_timers.pop(task.id, None)
                 if self._generations.get(task.id) == generation:

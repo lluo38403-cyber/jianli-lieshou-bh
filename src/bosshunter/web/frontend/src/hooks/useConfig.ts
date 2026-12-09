@@ -163,10 +163,16 @@ export function useConfig() {
     setDirty(!isConfigEqual(next, savedSnapshotRef.current))
   }, [])
 
-  /** 保存当前配置；返回保存是否成功，供“保存并离开”决定跳不跳。 */
-  const saveConfig = async (): Promise<boolean> => {
+  /** 保存当前配置并返回服务端原样结果（含 v68 的浏览器模式切换信息）；
+   * saveConfig 只取 ok，供“保存并离开”决定跳不跳。 */
+  const saveConfigDetailed = async (): Promise<{
+    ok: boolean
+    browser_mode?: string
+    mode_deferred?: boolean
+    mode_message?: string
+  }> => {
     const snapshot = configRef.current
-    if (!snapshot) return false
+    if (!snapshot) return { ok: false }
     // H-6：保存前集中校验全部数字区间与 min<=max——数字框清空变 0、
     // 输 e/- 变 NaN 的坏值不能等到启动任务时才暴露；有错不发请求。
     const numberErrors = validateConfigNumbers(snapshot)
@@ -179,7 +185,7 @@ export function useConfig() {
           : first.message,
       })
       setTimeout(() => setMessage(null), 3000)
-      return false
+      return { ok: false }
     }
     setSaving(true)
     setMessage(null)
@@ -200,18 +206,29 @@ export function useConfig() {
             : '设置已经保存了',
         })
         setDirty(false)
-        return true
+        return {
+          ok: true,
+          browser_mode: typeof data.browser_mode === 'string' ? data.browser_mode : undefined,
+          mode_deferred: Boolean(data.mode_deferred),
+          mode_message: typeof data.mode_message === 'string' ? data.mode_message : undefined,
+        }
       } else {
         setMessage({ type: 'error', text: data.error || '保存失败' })
-        return false
+        return { ok: false }
       }
     } catch (err) {
       setMessage({ type: 'error', text: '网络错误' })
-      return false
+      return { ok: false }
     } finally {
       setSaving(false)
       setTimeout(() => setMessage(null), 3000)
     }
+  }
+
+  /** 保存当前配置；返回保存是否成功，供“保存并离开”决定跳不跳。 */
+  const saveConfig = async (): Promise<boolean> => {
+    const result = await saveConfigDetailed()
+    return result.ok
   }
 
   const resetConfig = () => {
@@ -219,5 +236,5 @@ export function useConfig() {
     void fetchConfig()
   }
 
-  return { config, schema, loading, saving, dirty, error, waitingForService, message, updateConfig, saveConfig, resetConfig, fetchConfig }
+  return { config, schema, loading, saving, dirty, error, waitingForService, message, updateConfig, saveConfig, saveConfigDetailed, resetConfig, fetchConfig }
 }

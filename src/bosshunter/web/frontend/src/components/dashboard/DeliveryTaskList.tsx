@@ -21,18 +21,18 @@ function formatCount(value: unknown): number | null {
  * 再把“走到哪一步”按确认 → 投出 / 失败的顺序写出来。
  * 只列还没投出去的岗位（已确认排队中、没投出去）：已经投出去的岗位
  * 由同一页下面的“已投出的岗位”分区展示，这里不再重复列一遍。
- * 失败原因行内只放中文；英文技术串不直显，折叠在“查看原始错误”里。 */
-function jobResult(job: DeliveryJob, deliveryRunning: boolean): { label: string; detail: string; rawDetail: string | null; tone: 'ok' | 'bad' | 'wait' } {
+ * 失败原因行内只放中文；v68：英文技术串不再上界面。 */
+function jobResult(job: DeliveryJob, deliveryRunning: boolean): { label: string; detail: string; tone: 'ok' | 'bad' | 'wait' } {
   const errorDisplay = formatJobError(job.last_error || job.step_detail || '')
   switch (job.status) {
     case 'error':
-      return { label: '没投出去', detail: errorDisplay.inline || '没写原因，等着再试一次', rawDetail: errorDisplay.raw, tone: 'bad' }
+      return { label: '没投出去', detail: errorDisplay.inline || '没写原因，等着再试一次', tone: 'bad' }
     case 'approved':
       return deliveryRunning
-        ? { label: '正在排队，等着投', detail: '已经确认了，正在按顺序投', rawDetail: null, tone: 'wait' }
-        : { label: '已确认，等下次投递', detail: '已经确认了，下次投递时发出', rawDetail: null, tone: 'wait' }
+        ? { label: '正在排队，等着投', detail: '已经确认了，正在按顺序投', tone: 'wait' }
+        : { label: '已确认，等下次投递', detail: '已经确认了，下次投递时发出', tone: 'wait' }
     default:
-      return { label: '未知状态', detail: '', rawDetail: null, tone: 'wait' }
+      return { label: '未知状态', detail: '', tone: 'wait' }
   }
 }
 
@@ -248,12 +248,6 @@ export function DeliveryTaskList({
                 </div>
                 <p className="mt-1 text-xs text-muted">{jobFlow(job)}{when ? ` · ${when}` : ''}</p>
                 {result.detail && <p className="mt-1 text-sm leading-6 text-muted">{result.detail}</p>}
-                {result.rawDetail && (
-                  <details className="mt-1 text-xs text-muted">
-                    <summary className="cursor-pointer font-bold">查看原始错误</summary>
-                    <pre className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-card p-2">{result.rawDetail}</pre>
-                  </details>
-                )}
                 {job.status === 'error' && (
                   <p className="mt-1 text-xs text-primary">
                     去<Link to="/" className="font-bold underline">首页“这几个没投出去”</Link>那里再发一次，或者不要了。

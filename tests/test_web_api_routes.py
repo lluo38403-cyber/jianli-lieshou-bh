@@ -2158,8 +2158,10 @@ class WebApiRouteTests(unittest.TestCase):
                 runner.wait(timeout=5)
 
     def test_v59_config_post_applies_show_browser_live(self):
-        # v59 图3：任务跑着时保存配置改了“显示浏览器”开关，立刻按新
-        # 值显/隐工作浏览器，不用等任务重开；没任务在跑不碰浏览器。
+        # v68：开关是浏览器模式——任务跑着时保存配置改了开关，只记下
+        # 目标模式等任务结束再切（不中途重拉浏览器）；响应里带
+        # browser_mode/mode_deferred，面板据此显示“任务结束后切换”。
+        # 没任务在跑时立刻重拉生效（见 test_browser_mode）。
         started = Event()
         release = Event()
 
@@ -2179,22 +2181,30 @@ class WebApiRouteTests(unittest.TestCase):
             self.assertTrue(started.wait(timeout=5))
             try:
                 with patch.object(server, "task_runner", runner), \
-                        patch("bosshunter.browser.set_show_browser") as set_show, \
-                        patch("bosshunter.browser.activate_work_browser") as activate, \
-                        patch("bosshunter.browser.minimize_work_browser") as minimize:
+                        patch("bosshunter.browser.request_browser_mode",
+                              return_value={"applied": False, "deferred": True,
+                                            "mode": "visible",
+                                            "message": "已记下，本轮任务结束后切换。"}) as request_mode:
                     status, _, body = self._request(
                         "/api/config", "POST", {"ui": {"show_delivery_browser": True}}
                     )
                     self.assertTrue(status.startswith("200"), body)
-                    set_show.assert_called_once_with(True)
-                    activate.assert_called_once_with()
-                    minimize.assert_not_called()
+                    request_mode.assert_called_once_with(True, defer=True)
+                    payload = json.loads(body)
+                    self.assertEqual(payload["browser_mode"], "visible")
+                    self.assertTrue(payload["mode_deferred"])
+                    request_mode.reset_mock()
+                    request_mode.return_value = {"applied": False, "deferred": True,
+                                                 "mode": "silent",
+                                                 "message": "已记下，本轮任务结束后切换。"}
                     status, _, body = self._request(
                         "/api/config", "POST", {"ui": {"show_delivery_browser": False}}
                     )
                     self.assertTrue(status.startswith("200"), body)
-                    set_show.assert_called_with(False)
-                    minimize.assert_called_once_with()
+                    request_mode.assert_called_once_with(False, defer=True)
+                    payload = json.loads(body)
+                    self.assertEqual(payload["browser_mode"], "silent")
+                    self.assertTrue(payload["mode_deferred"])
             finally:
                 runner.stop(task_id)
                 release.set()

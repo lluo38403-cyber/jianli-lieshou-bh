@@ -219,6 +219,8 @@ interface WorkbenchData {
   platform_login?: Partial<Record<string, PlatformLoginInfo>> | null
   /** 后端 GET /api/workbench 新增：最近一次 preflight 结果（后端未提供时为空）。 */
   last_preflight?: LastPreflight | null
+  /** v68：工作浏览器当前模式（silent=后台静默无窗口，visible=可见窗口），后端未提供时为空。 */
+  browser_mode?: string | null
 }
 
 interface HistoryDetailPayload {

@@ -739,7 +739,7 @@ const server = http.createServer(async (req, res) => {
     } else {
       sendJson(res, {
         error: 'unknown endpoint',
-        endpoints: ['/health', '/targets', '/new', '/close', '/navigate', '/back', '/eval', '/click', '/clickAt', '/type', '/key', '/setFiles', '/scroll', '/screenshot', '/pdf', '/info'],
+        endpoints: ['/health', '/targets', '/new', '/close', '/navigate', '/back', '/eval', '/click', '/clickAt', '/type', '/key', '/setFiles', '/scroll', '/screenshot', '/pdf', '/info', '/minimize', '/activate'],
       }, 404);
     }
   } catch (error) {

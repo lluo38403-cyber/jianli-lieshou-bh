@@ -174,38 +174,37 @@ function stopReasonToneClass(reason: string | undefined, dailyLimit: number | nu
   return 'bg-secondary text-primary'
 }
 
-/** v60：send_errors 卡片里的失败原因——英文技术串不直显，行内只放中文，
- * 原串折叠在“查看原始错误”里（和投递跟进页同一份口径）。 */
+/** v60：send_errors 卡片里的失败原因——英文技术串不直显，行内只放中文。
+ * v68：原始错误串不再上界面（后端已经翻成中文，面板只展示中文）。 */
 function SendErrorReason({ error }: { error?: string | null }) {
   const shown = formatJobError(error || '')
   return (
-    <>
-      <div className="mt-1 text-xs text-danger">没发出去的原因：{shown.inline || '发失败了，等着再试'}</div>
-      {shown.raw && (
-        <details className="mt-1 text-xs text-muted">
-          <summary className="cursor-pointer font-bold">查看原始错误</summary>
-          <pre className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-card p-2">{shown.raw}</pre>
-        </details>
-      )}
-    </>
+    <div className="mt-1 text-xs text-danger">没发出去的原因：{shown.inline || '发失败了，等着再试'}</div>
   )
 }
 
 /**
- * v59 图3：“显示浏览器”开关拨动：先本地改值、再保存（服务端收到
- * 就立刻按新值显/隐正在跑的窗口，不用等任务重开）；保存失败改回
- * 去、不骗用户。
+ * v68：“显示浏览器”开关 = 切换浏览器运行模式（默认关 = 后台静默无
+ * 窗口，开 = 可见浏览器窗口）。先本地改值、再保存；服务端无任务时
+ * 立刻重拉生效，任务跑着时记下来等任务结束再切——提示要分清“已切
+ * 换”和“任务结束后切换”，不骗用户；保存失败改回去。
  */
 async function applyShowBrowserChange(
   next: boolean,
   prev: boolean,
-  api: { updateConfig: (path: string, value: unknown) => void; saveConfig: () => Promise<boolean> },
+  api: { updateConfig: (path: string, value: unknown) => void; saveConfigDetailed: () => Promise<{ ok: boolean; mode_deferred?: boolean; mode_message?: string }> },
   setNotice: (text: string) => void,
 ): Promise<void> {
   api.updateConfig('ui.show_delivery_browser', next)
-  const ok = await api.saveConfig()
-  if (ok) {
-    setNotice(next ? '浏览器窗口已显示，可以看找工作、投递的过程了。' : '浏览器窗口已隐藏回后台，继续静默运行。')
+  const result = await api.saveConfigDetailed()
+  if (result.ok) {
+    if (result.mode_message) {
+      setNotice(result.mode_message)
+    } else if (result.mode_deferred) {
+      setNotice(next ? '已记下，正在跑的任务结束后切换到可见浏览器模式。' : '已记下，正在跑的任务结束后切换到后台静默模式。')
+    } else {
+      setNotice(next ? '已切换到可见浏览器模式，可以看找工作、投递的过程了。' : '已切换到后台静默模式，继续无窗口运行。')
+    }
   } else {
     api.updateConfig('ui.show_delivery_browser', prev)
     setNotice('开关没改成，请稍后再试。')
@@ -244,9 +243,20 @@ function taskErrorFeedback(error: string, browserName = '浏览器') {
       detail: `请在已连接的${browserName}中打开 BOSS 直聘并确认账号仍处于登录状态。`,
     }
   }
+  // v68：已经是中文的业务句直接展示（与后端 format_user_error 同口径，
+  // 后端先翻过一遍，前端这里是同一道防线）；认不得的英文技术串才给
+  // 一句通用中文，原始串不上界面。
+  const cjkSegments = error.split(/[：:]/).map(part => part.trim()).filter(part => /[\u4e00-\u9fff]/.test(part))
+  const joined = cjkSegments.join('：')
+  if (joined.length >= 6) {
+    return {
+      title: '任务运行失败',
+      detail: joined,
+    }
+  }
   return {
     title: '任务运行失败',
-    detail: '请看一下原始错误；修好设置或连接问题后，重新点检查。',
+    detail: '请检查一下设置或连接问题，修好后重新点检查。',
   }
 }
 
@@ -674,10 +684,10 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
   const [forceStopping, setForceStopping] = useState(false)
   const update = useUpdateContext()
   const auth = useAuth()
-  const { config, updateConfig, saveConfig } = useConfig()
-  /** v59 图3：“显示浏览器”开关（默认关），拨一下立刻按新值显/隐正在跑的窗口。 */
+  const { config, updateConfig, saveConfigDetailed } = useConfig()
+  /** v68：“显示浏览器”开关 = 切换浏览器运行模式（默认关 = 后台静默无窗口）。 */
   const showBrowser = Boolean(config?.ui?.show_delivery_browser)
-  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfig }, setNotice) }
+  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfigDetailed }, setNotice) }
   const [updateNote, setUpdateNote] = useState('')
   /** 手动检查没查到时才 true：提示旁边出现“再试一次”按钮。 */
   const [updateCheckFailed, setUpdateCheckFailed] = useState(false)
@@ -1660,10 +1670,6 @@ export default function DashboardPage({ view = 'workbench' }: DashboardPageProps
               <div className="mt-3 rounded-2xl border border-danger-border bg-danger-soft px-4 py-3 text-sm text-danger">
                 <div className="font-black">{visibleTaskError.title}</div>
                 <p className="mt-1 text-xs leading-5">{visibleTaskError.detail}</p>
-                <details className="mt-2 text-xs text-muted">
-                  <summary className="cursor-pointer font-bold">查看原始错误</summary>
-                  <pre className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-card p-2">{visibleTask.error}</pre>
-                </details>
               </div>
             )}
             {visibleTask.stop_reason && (
@@ -2435,10 +2441,10 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
   const [permanentDeleteIds, setPermanentDeleteIds] = useState<string[]>([])
   const [permanentDeleteAcknowledged, setPermanentDeleteAcknowledged] = useState(false)
   const { items, total, allTotal, cityOptions, loading, error, lastRefreshedAt: jobsRefreshedAt, refresh: refreshJobs } = useJobSearch(filters, page, pageSize, sortBy, sortOrder)
-  const { config, updateConfig, saveConfig } = useConfig()
+  const { config, updateConfig, saveConfigDetailed } = useConfig()
   /** v59 图3：“显示浏览器”开关（默认关），拨一下立刻按新值显/隐正在跑的窗口。 */
   const showBrowser = Boolean(config?.ui?.show_delivery_browser)
-  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfig }, setNotice) }
+  const handleShowBrowserChange = (next: boolean) => { void applyShowBrowserChange(next, showBrowser, { updateConfig, saveConfigDetailed }, setNotice) }
   // 分数发光的门槛就是“多少分以上才投”：配置里改了阈值，发光跟着变。
   const scoreThreshold = typeof config?.scoring?.threshold === 'number' ? config.scoring.threshold : 60
   const { workbench: deliveryWorkbench, error: progressError, refresh: refreshWorkbench, pauseTask, resumeTask, stopTask } = useDashboard('workbench')
@@ -2945,10 +2951,15 @@ function JobsPoolView({ updateJobStatus }: { updateJobStatus: (jobId: string, st
       {notice && <div className="mb-4 rounded-xl bg-secondary px-4 py-3 text-sm text-primary">{notice}</div>}
       <div className="mb-3">
         <TaskPhaseProgress task={deliveryWorkbench.task || deliveryWorkbench.last_task} />
-        {/* v59 图3：“显示浏览器”开关恢复了（默认关）：找工作、投递默认后台静默运行，打开开关能看到浏览器窗口、看过程。 */}
+        {/* v68：“显示浏览器”开关 = 切换浏览器运行模式（默认关 = 后台静默无窗口，开 = 可见窗口）；下面一行显示当前实际模式。 */}
         <div className="mt-2">
           <ShowBrowserSwitch checked={showBrowser} onChange={handleShowBrowserChange} />
         </div>
+        {deliveryWorkbench.browser_mode && (
+          <p className="mt-1 text-xs text-muted">
+            当前模式：{deliveryWorkbench.browser_mode === 'visible' ? '可见浏览器（能看到找工作、投递的过程）' : '后台静默（无浏览器窗口）'}
+          </p>
+        )}
         {jobsTaskControllable && jobsActiveTask && (
           <div className="mt-2 flex flex-wrap gap-2">
             {jobsActiveTask.status === 'running' && (

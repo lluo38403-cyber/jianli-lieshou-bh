@@ -47,8 +47,10 @@ class LaunchDebuggableBrowserTests(unittest.TestCase):
         _sleep, popen, debug_version, _port, _profile, _discover = self._patches(self)
         from bosshunter.browser.runtime import launch_debuggable_browser
 
+        # v68：可见模式才复用外来实例——静默模式下外来可见实例要跳过
+        # （绝不在别人的可见浏览器里静默跑任务），所以这里按可见测。
         debug_version.return_value = _live_version()
-        self.assertTrue(launch_debuggable_browser(_config()))
+        self.assertTrue(launch_debuggable_browser(_config(), headless=False))
         popen.assert_not_called()
 
     def test_spawns_chrome_with_debug_args_and_dedicated_profile(self):

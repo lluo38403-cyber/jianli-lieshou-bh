@@ -8,16 +8,22 @@ the window icon is the browser's own -- --app mode takes the browser
 executable's icon and there is no light way to override it, so we accept
 browser icon + "简历猎手" title instead of a heavy workaround.
 
-One instance for the panel and the work browser (v27): the --app
-window runs in the SAME Chrome instance as the login/apply browser --
-the dedicated profile (~/.jianli-lieshou/browser-profile) and the same
-debug port (pick_chrome_debug_port: an already-listening port wins,
-otherwise the first free configured port). One taskbar icon, and the
-panel and the work tabs share login state, so the panel no longer
-reports "浏览器没连上" while BOSS is logged in. Before v27 the --app
-window used NO --user-data-dir and NO --remote-debugging-port, so it
-ran in the browser's default profile -- a different process from the
-login browser, two taskbar icons, desynced state.
+Two instances since v68: the --app window runs in its OWN Chrome
+instance -- a dedicated panel profile (~/.jianli-lieshou/panel-profile)
+and its own debug port (pick_panel_debug_port) -- separate from the
+work browser (browser-profile + chrome_ports). The split is what makes
+the silent mode possible: the work browser can run --headless=new (no
+window at all) while the panel stays visible, and switching modes
+relaunches only the work browser (same profile, login state kept)
+without touching the panel. Before v68 they shared one instance, so
+killing the work browser killed the panel too, and a headless work
+browser would have taken the panel window down with it. The panel
+profile only holds three small UI states (tour done, skipped update
+version, interview-prep address); moving it resets those once.
+Before v27 the --app window used NO --user-data-dir and NO
+--remote-debugging-port, so it ran in the browser's default profile --
+a different process from the login browser, two taskbar icons,
+desynced state.
 
 Closing the app window exits the whole program (v25): the service
 used to keep running in the background after the window closed, which
@@ -942,9 +948,14 @@ def launch_app_window(
     否则第一个空闲端口）。以前 --app 不带 --user-data-dir /
     --remote-debugging-port，走默认配置，是另一个进程：任务栏出现
     两个 Chrome 图标，主界面与工作浏览器登录态还不同步。
-    这次新拉起的实例会记进 launched-browser state（v25 的退出清理
-    按这条记录停它）；端口已在监听时是交接给已在跑的实例，不记——
-    那个实例不是这次拉的，Popen 的那个进程也立刻就退了。
+    v68：拆开了——面板跑自己的实例（专用目录 panel-profile +
+    panel_ports 的端口，永远可见），工作浏览器跑另一个实例
+    （browser-profile + chrome_ports，按开关静默/可见）。两个
+    实例的登录态不再共享（面板本来也不需要 BOSS 登录态），工作
+    浏览器的登录态仍在 browser-profile 里，模式切换重拉也不丢。
+    这次新拉起的面板实例会记进 panel-browser state（v25 的退出
+    清理按它停面板 Chrome）；端口已在监听时是交接给已在跑的实例，
+    不记——那个实例不是这次拉的，Popen 的那个进程也立刻就退了。
     Returns the Popen handle when an --app window was launched (the exe
     holds it so the update path can close exactly this window later),
     or None when it fell back to webbrowser.open. Never raises: in any
@@ -967,22 +978,23 @@ def launch_app_window(
         }
         if os.name == "nt":
             kwargs["creationflags"] = _CREATE_NO_WINDOW
-        # 共享 pick：端口已在监听说明实例已在跑，--app 交接给它；
-        # 没在监听就由这次拉起的新实例占这个端口。任何一步失败都
-        # 回落到不带 profile/端口的旧行为，总能开出窗口。
+        # v68：面板用自己的 pick 与配置目录（见模块头注释）：端口已在
+        # 监听说明面板实例已在跑，--app 交接给它；没在监听就由这次
+        # 拉起的新实例占这个端口。任何一步失败都回落到不带 profile/
+        # 端口的旧行为，总能开出窗口。
         debug_port: int | None = None
         profile_dir = None
         port_listening = False
         try:
             from bosshunter.browser.runtime import (
                 _chrome_debug_version,
-                get_browser_profile_dir,
-                pick_chrome_debug_port,
+                get_panel_profile_dir,
+                pick_panel_debug_port,
             )
 
-            debug_port = pick_chrome_debug_port(config)
+            debug_port = pick_panel_debug_port(config)
             if debug_port is not None:
-                profile_dir = get_browser_profile_dir()
+                profile_dir = get_panel_profile_dir()
                 try:
                     profile_dir.mkdir(parents=True, exist_ok=True)
                 except OSError:
@@ -1030,12 +1042,22 @@ def launch_app_window(
             _APP_WINDOW_URL = panel_url if panel_url is not None else url
             _APP_WINDOW_SPLASH_URL = splash_url
             if debug_port is not None and profile_dir is not None and not port_listening:
-                # 这次新拉的实例：记下来，v25 的退出清理按它停 Chrome。
-                # 交接的不记——那是已在跑实例的进程，不是这次拉的。
+                # 这次新拉的面板实例：记进 panel-browser state，v25 的
+                # 退出清理按它停面板 Chrome。交接的不记——那是已在跑
+                # 实例的进程，不是这次拉的。
                 try:
-                    from bosshunter.browser.runtime import _record_launched_browser
+                    from bosshunter.browser.runtime import (
+                        PANEL_STATE_FILENAME,
+                        _record_launched_browser,
+                    )
 
-                    _record_launched_browser(proc, profile_dir, debug_port, executable)
+                    _record_launched_browser(
+                        proc,
+                        profile_dir,
+                        debug_port,
+                        executable,
+                        state_filename=PANEL_STATE_FILENAME,
+                    )
                 except Exception:
                     pass
             return proc
@@ -1085,12 +1107,12 @@ def launch_splash_window(
 def close_app_window(timeout: float = 3.0) -> bool:
     """Terminate exactly the held --app window process, nothing else.
 
-    Returns True when a live window process was terminated. v27：主窗口
-    与工作浏览器共用一个 Chrome 实例，held 句柄是浏览器主进程时
-    （--app 窗口拉起了这个实例）terminate 会连工作标签页一起关掉——
-    调用的地方是更新换版（apply_update 关窗后本来就要停 runtime、
-    停自己拉的 Chrome），不丢东西。Chrome 把 --app 交给已在跑实例
-    时句柄早已退出，直接放过。关窗从不删浏览器配置。
+    Returns True when a live window process was terminated. v68：面板与
+    工作浏览器已是两个实例，held 句柄是面板实例的主进程，terminate
+    只关面板、不碰工作标签页（v27 共用实例时才会连工作标签一起关
+    掉）。调用的地方是更新换版（apply_update 关窗后本来就要停
+    runtime、停自己拉的 Chrome），不丢东西。Chrome 把 --app 交给
+    已在跑实例时句柄早已退出，直接放过。关窗从不删浏览器配置。
     """
     global _APP_WINDOW_PROC
     global _APP_WINDOW_STARTED_AT

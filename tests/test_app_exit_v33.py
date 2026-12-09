@@ -405,7 +405,10 @@ class ChromeLangFlagTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "profile"
             with (
-                patch("bosshunter.browser.runtime.pick_chrome_debug_port", return_value=9222),
+                # v68：launch 不再走 pick_chrome_debug_port，自己按端口扫
+                # （外来实例占着端口时静默要跳过）；端口占用情况也要扮出来，
+                # 否则沙箱里 9222 上活着的 TG Chrome 会让它认作已占用。
+                patch("bosshunter.browser.runtime._is_port_available", return_value=True),
                 patch("bosshunter.browser.runtime._chrome_debug_version",
                       side_effect=[None, {"webSocketDebuggerUrl": "ws://x"}]),
                 patch("bosshunter.browser.diagnostics.resolve_browser_executable",

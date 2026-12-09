@@ -539,6 +539,25 @@ def handle_page_risk(
             f"触发平台安全验证（{name}），投递已暂停："
             "请在浏览器中手动完成验证后点击继续"
         )
+        # v68：静默无窗口模式下用户根本看不到验证页——先把浏览器重
+        # 拉成可见窗口（同一配置目录，登录态不丢），再在新标签里打开
+        # 验证页。重拉会杀掉当前标签页：本岗位按风控失败记，下一岗位
+        # 继续在可见浏览器里投；任务结束时按配置切回静默。
+        relaunched_for_captcha = False
+        try:
+            from bosshunter.browser import browser_is_headless as _browser_is_headless
+            from bosshunter.browser import request_browser_mode as _request_browser_mode
+
+            if _browser_is_headless():
+                _request_browser_mode(True)
+                relaunched_for_captcha = True
+                from bosshunter.browser import new_tab as _new_tab
+
+                captcha_url = str(detected.get("url") or "")
+                if captcha_url:
+                    target_id = _new_tab(captcha_url, background=False) or target_id
+        except Exception:
+            pass
         # v54：验证码必须人眼看见——投递全程窗口都最小化在后台，不把
         # 这页带到前台，用户根本找不到验证页。这是唯一该置前的场景，
         # 投递流程别处一律不置前；激活失败也不影响等验证本身。
@@ -564,6 +583,10 @@ def handle_page_risk(
             if stop_event is not None and stop_event.is_set():
                 return "stopped"
             return "verification_timeout"
+        if relaunched_for_captcha:
+            # 重拉杀掉了本岗位的标签页，验证过了也回不去那个标签——
+            # 本岗位按风控失败记，下一岗位继续在可见浏览器里投。
+            return "captcha"
     return "captcha"
 
 

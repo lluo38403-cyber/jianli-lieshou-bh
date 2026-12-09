@@ -12,10 +12,12 @@ from bosshunter.browser.client import RuntimeClient
 from bosshunter.browser.runtime import (
     ensure_runtime,
     get_runtime_url,
+    get_work_browser_status,
     pick_chrome_debug_port,
     runtime_health,
     runtime_targets,
     set_browser_config,
+    set_desired_headless,
     task_browser_gone,
 )
 
@@ -26,11 +28,12 @@ CDP_DIRECT_URL = "http://localhost:9222"
 CDP_DEFAULT_URL = "http://127.0.0.1:9222"
 NAV_TIMEOUT_MS = 15000
 
-# v59 图3：恢复“显示浏览器”开关（默认关）。唯一事实来源是这个进程
-# 内全局——开关是“活”的：每次决定显隐都现读它，不拍快照；服务器收
-# 到设置保存、值变了且任务在跑时，立刻按新值显/隐（见
-# server.api_config_post）。登录与任务浏览器共用同一份用户数据目录，
-# 隐藏时复用已登录状态，不用重新登录。
+# v68：开关 = 浏览器运行模式，唯一事实来源是这个进程内全局——
+# 开 = 可见浏览器窗口，关 = 后台静默无窗口（--headless=new）。
+# 每次决定显隐/模式都现读它，不拍快照；服务器收到设置保存、值变了
+# 就立刻按新值重拉浏览器（无任务时）或记下来等任务结束再重拉
+# （任务跑着时），见 request_browser_mode。登录与任务浏览器共用
+# 同一份用户数据目录，模式切换重拉也不丢登录态。
 _SHOW_BROWSER_OVERRIDE = False
 # 验证码等待期间：用户必须亲眼看到验证页才能手动过，显隐逻辑暂停
 # （守望线程不最小化、开关切换也不碰窗口），验证完自动解除。
@@ -38,14 +41,145 @@ _VERIFICATION_HOLD = False
 
 
 def set_show_browser(value: bool) -> None:
-    """Set the live show-browser override (v59 图3）。"""
+    """Set the live show-browser override (v68: 开=可见，关=静默无窗口）。
+
+    同时写 runtime 的期望模式：下次拉浏览器按这个模式起。
+    """
     global _SHOW_BROWSER_OVERRIDE
     _SHOW_BROWSER_OVERRIDE = bool(value)
+    set_desired_headless(not _SHOW_BROWSER_OVERRIDE)
 
 
 def get_show_browser() -> bool:
-    """Current show-browser override (v59 图3）。"""
+    """Current show-browser override (v68：开=可见，关=静默无窗口）。"""
     return _SHOW_BROWSER_OVERRIDE
+
+
+def get_browser_mode() -> str:
+    """Live work-browser mode for the panel: "silent" or "visible" (v68).
+
+    有我们实例在跑时以实例为准；没在跑时以开关（目标模式）为准——
+    面板显示的是“当前模式”，不是配置值。
+    """
+    status = get_work_browser_status()
+    if status["running"]:
+        return "silent" if status["headless"] else "visible"
+    return "visible" if get_show_browser() else "silent"
+
+
+def browser_is_headless() -> bool:
+    """True only when our work browser is live and headless (v68)."""
+    status = get_work_browser_status()
+    return bool(status["running"] and status["headless"])
+
+
+def _relaunch_work_browser(*, headless: bool) -> bool:
+    """(Re)launch the work browser in the given mode; True when it answers.
+
+    模式已经对时 launch 自己会复用，不动；不对时停掉重拉（同一配置
+    目录，登录态不丢）。没拉起过时直接拉。
+    """
+    return ensure_runtime(headless=headless)
+
+
+def request_browser_mode(show: bool, *, defer: bool = False) -> dict[str, Any]:
+    """Switch the work-browser mode (v68).
+
+    show=True → 可见浏览器窗口；False → 后台静默无窗口。无任务时
+    立刻重拉生效（同一配置目录，登录态不丢）；任务跑着时
+    （defer=True）只记下目标模式，任务结束时
+    apply_pending_browser_mode() 再重拉。验证码等待期间不切换——
+    用户必须看到验证页。没在跑的浏览器：切可见就现拉一个出来
+    （让用户立刻看到切换生效），切静默则什么都不做（没窗口可藏，
+    下次启动按静默起）。
+    """
+    set_show_browser(show)
+    mode = "visible" if show else "silent"
+    if verification_hold_active():
+        return {
+            "applied": False,
+            "deferred": True,
+            "mode": mode,
+            "message": "正在等你手动验证，验证完再切换。",
+        }
+    if defer:
+        return {
+            "applied": False,
+            "deferred": True,
+            "mode": mode,
+            "message": "已记下，本轮任务结束后切换。",
+        }
+    status = get_work_browser_status()
+    if not status["running"] and not show:
+        return {"applied": True, "deferred": False, "mode": mode, "message": "已切换到后台静默模式。"}
+    if not _relaunch_work_browser(headless=not show):
+        return {
+            "applied": False,
+            "deferred": False,
+            "mode": mode,
+            "message": "浏览器没连上：工作浏览器没启动起来，再试一次。",
+        }
+    return {
+        "applied": True,
+        "deferred": False,
+        "mode": mode,
+        "message": "已切换到可见浏览器模式。" if show else "已切换到后台静默模式。",
+    }
+
+
+def apply_pending_browser_mode(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Apply the desired mode after a task ends (v68).
+
+    任务跑着时拨的开关只改了目标模式没重拉；任务结束调这里，模式
+    不一致就重拉一次（无任务时立即生效）。没有待应用的切换时不动。
+    传 config 时以配置里的开关值为准（事实来源）——验证码重拉后
+    进程内开关还留在“开”，任务结束要按配置切回静默，不能按进程
+    内开关值判断。
+    """
+    if isinstance(config, dict):
+        set_show_browser(bool((config.get("ui") or {}).get("show_delivery_browser", False)))
+    mode = get_browser_mode()
+    if verification_hold_active():
+        return {
+            "applied": False,
+            "deferred": True,
+            "mode": mode,
+            "message": "正在等你手动验证，验证完再切换。",
+        }
+    status = get_work_browser_status()
+    want_headless = not get_show_browser()
+    if not status["running"]:
+        return {"applied": True, "deferred": False, "mode": mode, "message": ""}
+    if status["headless"] == want_headless:
+        return {"applied": True, "deferred": False, "mode": mode, "message": ""}
+    ok = _relaunch_work_browser(headless=want_headless)
+    return {
+        "applied": ok,
+        "deferred": False,
+        "mode": get_browser_mode(),
+        "message": "" if ok else "浏览器没连上：工作浏览器没启动起来，再试一次。",
+    }
+
+
+def ensure_browser_mode_for_task(config: dict[str, Any] | None = None) -> bool:
+    """Make sure the work browser runs in the mode the config asks (v68).
+
+    任务开始时调：上次“去登录”强制可见后浏览器还留在可见模式，
+    而配置要求静默时，在这里重拉回静默（同一配置目录，登录态不丢），
+    任务全程不弹窗。模式已经对就什么都不做。返回 False 表示浏览器
+    没能按要的模式起来（调用方按“浏览器没连上”处理）。
+    """
+    if isinstance(config, dict):
+        show = bool((config.get("ui") or {}).get("show_delivery_browser", False))
+    else:
+        show = get_show_browser()
+    set_show_browser(show)
+    status = get_work_browser_status()
+    if not status["running"]:
+        return True  # 没在跑：启动时按模式拉，_ready 那边会处理。
+    if status["headless"] == (not show):
+        return True
+    return _relaunch_work_browser(headless=not show)
 
 
 def set_verification_hold(value: bool) -> None:
@@ -68,10 +202,10 @@ def _client() -> RuntimeClient:
     return RuntimeClient()
 
 
-def _ready(allow_launch: bool = True, target_url: str | None = None) -> bool:
+def _ready(allow_launch: bool = True, target_url: str | None = None, headless: bool | None = None) -> bool:
     from bosshunter.browser.ownership import browser_execution
     with browser_execution():
-        return ensure_runtime(allow_launch=allow_launch, target_url=target_url)
+        return ensure_runtime(allow_launch=allow_launch, target_url=target_url, headless=headless)
 
 
 def check_chrome_connection() -> dict | None:
@@ -147,7 +281,11 @@ def minimize_work_browser() -> None:
     后台再开工。只读已启动的 runtime，浏览器没起来就不拉起——免得
     为了最小化反而把浏览器拉出来闪一下。面板窗口（127.0.0.1:8686）
     不是工作窗口，不碰。验证码等待期间不碰——用户必须看到验证页。
+    v68：静默无窗口模式下没有窗口可管，直接返回（最小化一个不存在
+    的窗口没有意义）。
     """
+    if browser_is_headless():
+        return
     if verification_hold_active():
         return
     try:
@@ -172,12 +310,12 @@ def close_work_tabs() -> int:
 
     任务结束时调：只关工作标签（BOSS/智联/51job/猎聘页、data: 起始
     页），本机回环标签（面板 127.0.0.1:8686、启动页）一个不动——
-    面板 --app 窗口和工作浏览器是同一个 Chrome 实例（v27），整进
-    程杀掉会连面板一起关掉，只能逐个关工作标签；工作窗口的标签
-    关光了窗口自己就没了，任务栏里不再挂着 BOSS 窗口。验证码等
-    待期间不碰——用户必须看到验证页。只读已启动的 runtime，浏览
-    器没起来就不拉起；直接调 RuntimeClient，不走 _ready()，免得
-    为了关标签反而把浏览器拉出来。
+    v68 起面板与工作浏览器已是两个实例，杀工作浏览器进程也不会
+    关掉面板；但进程要留着：后台巡检要靠它查登录态、下个任务启动
+    也快，所以只关标签不杀进程。验证码等待期间不碰——用户必须看到
+    验证页。只读已启动的 runtime，浏览器没起来就不拉起；直接调
+    RuntimeClient，不走 _ready()，免得为了关标签反而把浏览器拉出来。
+    静默模式下同样关标签（无窗口实例里的标签也要清干净）。
     """
     if verification_hold_active():
         return 0
@@ -207,7 +345,10 @@ def apply_browser_visibility(target_id: str) -> None:
     开关开就置前，关就最小化；每次调用都现读开关，不拍快照——
     开关中途切换，下一处显隐决策立刻按新值走。验证码等待期间不
     碰窗口（用户必须看到验证页），激活/最小化失败都静默忽略。
+    v68：静默无窗口模式下没有窗口可管，直接返回。
     """
+    if browser_is_headless():
+        return
     if verification_hold_active():
         return
     try:
@@ -224,8 +365,11 @@ def activate_work_browser() -> None:
 
     只置前第一个工作窗口——够用户看着过程；逐个窗口都置前只会
     闪屏。只读已启动的 runtime，浏览器没起来就不拉起。面板窗口
-    （127.0.0.1:8686）不是工作窗口，不碰。
+    （127.0.0.1:8686）不是工作窗口，不碰。v68：静默无窗口模式下
+    没有窗口可置前，直接返回（切可见请走 request_browser_mode）。
     """
+    if browser_is_headless():
+        return
     try:
         targets = runtime_targets() or []
     except Exception:
@@ -339,9 +483,13 @@ def open_platform_tab(url: str) -> dict[str, Any]:
     同一路的 targets 列表里复核到，否则这次打开不算成功（标签页
     落在了别的浏览器里），前端不启动登录守望、直接报原因。
     失败时仍只报“浏览器没连上…”，不加回退。
+    v68：去登录强制可见——_ready 传 headless=False，静默模式下会
+    先把工作浏览器重拉成可见窗口（同一配置目录，登录态不丢）。
+    任务跑着时点“去登录”，重拉会让当前任务干净停下（v61 前例：
+    浏览器没了任务就停），登录本身不受影响。
     """
     was_up = runtime_targets() is not None
-    if not _ready(target_url=url):
+    if not _ready(target_url=url, headless=False):
         return {
             "target_id": None,
             "browser_started": False,

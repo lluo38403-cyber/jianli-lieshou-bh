@@ -799,7 +799,8 @@ def _check_hr_replies_once(task: WorkbenchTask, config: dict) -> None:
 		else:
 			_log(task, "刚查过 HR 回复，暂无新的")
 	except Exception as exc:
-		_log(task, f"查 HR 回复没成（不影响采集结果）：{exc}")
+		# v68：日志只写中文业务句，不把原始报错拼进面板日志。
+		_log(task, "查 HR 回复没成（不影响采集结果）")
 
 
 def _execute_collect(task: WorkbenchTask, config: dict) -> None:
@@ -2968,8 +2969,13 @@ def api_workbench():
 				"sent": sent,
 				"remaining": max(limit - sent, 0),
 			}
+		from bosshunter.browser import get_browser_mode
+
 		status = task_runner.status()
 		return _json_response({
+			# v68：工作浏览器当前模式（silent=后台静默无窗口，
+			# visible=可见窗口），面板据此显示模式状态行。
+			"browser_mode": get_browser_mode(),
 			"funnel": get_funnel_stats(db),
 			"funnel_today": get_funnel_stats(db, today=True),
 			"pending_confirmation": [
@@ -4771,8 +4777,6 @@ def api_config_post():
 		if error := greeting_config_error(data):
 			return _json_response({"error": error}, 400)
 
-		# v59 图3：开关是活的——值变了且任务在跑，立刻按新值显/隐
-		# 正在跑的工作浏览器，不用等任务重开；验证码等待期间不碰窗口。
 		try:
 			old_show = bool((load_config(CONFIG_PATH).get("ui") or {}).get("show_delivery_browser", False))
 		except Exception:
@@ -4782,25 +4786,30 @@ def api_config_post():
 		# Write YAML (backend exclusively owns YAML serialization)
 		reclassified = _write_config(data)
 
+		# v68：开关是浏览器模式——值变了就按新模式切：无任务时立刻
+		# 重拉生效，任务跑着时记下来等任务结束再重拉（验证码等待
+		# 期间也不切）。响应里带 browser_mode/mode_deferred，面板按
+		# 这个显示“已切换”还是“任务结束后切换”。
+		browser_mode = None
+		mode_deferred = False
+		mode_message = ""
 		if new_show != old_show:
 			try:
-				from bosshunter.browser import (
-					activate_work_browser,
-					minimize_work_browser,
-					set_show_browser,
-					verification_hold_active,
-				)
+				from bosshunter.browser import request_browser_mode
 
-				if task_runner.active_task() is not None and not verification_hold_active():
-					set_show_browser(new_show)
-					if new_show:
-						activate_work_browser()
-					else:
-						minimize_work_browser()
+				running = task_runner.active_task() is not None
+				result = request_browser_mode(new_show, defer=running)
+				browser_mode = result["mode"]
+				mode_deferred = bool(result["deferred"])
+				mode_message = result["message"]
 			except Exception:
 				pass
 
 		payload = {"success": True, "message": "配置已保存"}
+		if browser_mode is not None:
+			payload["browser_mode"] = browser_mode
+			payload["mode_deferred"] = mode_deferred
+			payload["mode_message"] = mode_message
 		if reclassified:
 			payload["reclassified"] = reclassified
 			payload["threshold"] = _scoring_threshold(data)

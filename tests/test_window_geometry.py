@@ -263,7 +263,7 @@ class LaunchWithGeometryTests(unittest.TestCase):
         popen.return_value = proc
         with (
             patch("bosshunter.app_window.find_app_browser", return_value="C:/Chrome/chrome.exe"),
-            patch("bosshunter.browser.runtime.pick_chrome_debug_port", return_value=None),
+            patch("bosshunter.browser.runtime.pick_panel_debug_port", return_value=None),
         ):
             return app_window.launch_app_window("http://127.0.0.1:8686")
 

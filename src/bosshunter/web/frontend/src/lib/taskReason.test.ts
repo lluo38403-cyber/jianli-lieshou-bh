@@ -68,7 +68,7 @@ describe('formatJobError (v60)', () => {
     expect(formatJobError('对方暂时不接受新消息')).toEqual({ inline: '对方暂时不接受新消息', raw: null })
   })
 
-  it('replaces English technical errors inline and keeps the raw text for the fold', () => {
+  it('replaces English technical errors inline and keeps the raw text only for logs (v68: no fold in the UI)', () => {
     expect(formatJobError('ConnectionError: timeout after 30s')).toEqual({
       inline: '原因见任务日志',
       raw: 'ConnectionError: timeout after 30s',

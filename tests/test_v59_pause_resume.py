@@ -283,17 +283,21 @@ def test_task_run_sets_and_resets_show_browser():
     runner = WorkbenchTaskRunner({"collect": collect_executor})
     # 任务模块里 import 进来的那份 activate/minimize 由定时器和守望线程
     # 调，拦住它们、只记调用次数（沙箱里没有真浏览器）。
-    with patch("bosshunter.web.tasks.activate_work_browser") as task_activate, \
-            patch("bosshunter.web.tasks.minimize_work_browser") as task_minimize:
-        task = runner.start("collect", {"ui": {"show_delivery_browser": True}})
-        assert started.wait(timeout=5)
-        # 任务跑着时开关全局是开的；0.5 秒定时器按开关值置前。
+    try:
+        with patch("bosshunter.web.tasks.activate_work_browser") as task_activate, \
+                patch("bosshunter.web.tasks.minimize_work_browser") as task_minimize:
+            task = runner.start("collect", {"ui": {"show_delivery_browser": True}})
+            assert started.wait(timeout=5)
+            # 任务跑着时开关全局是开的；0.5 秒定时器按开关值置前。
+            assert browser_mod.get_show_browser() is True
+            time.sleep(0.7)
+            assert task_activate.called
+            assert not task_minimize.called
+            release.set()
+            runner.wait(timeout=5)
+        # v68：任务结束不再把开关复位回默认关——配置才是事实来源，
+        # 开关值留在配置值上，下个任务开始时按配置重设。
         assert browser_mod.get_show_browser() is True
-        time.sleep(0.7)
-        assert task_activate.called
-        assert not task_minimize.called
-        release.set()
-        runner.wait(timeout=5)
-    # 任务结束复位回默认关。
-    assert browser_mod.get_show_browser() is False
-    assert runner.status()["last_task"]["status"] == "completed"
+        assert runner.status()["last_task"]["status"] == "completed"
+    finally:
+        browser_mod.set_show_browser(False)

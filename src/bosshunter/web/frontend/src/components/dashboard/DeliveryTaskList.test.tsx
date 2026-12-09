@@ -114,7 +114,7 @@ describe('DeliveryTaskList', () => {
     expect(screen.queryByText('运行全流程')).toBeNull()
   })
 
-  it('shows an English job error only as a Chinese inline note with the raw text folded away (v60)', () => {
+  it('shows an English job error only as a Chinese inline note, raw text nowhere (v68)', () => {
     renderList(
       [buildTask({ status: 'completed', metrics: { send_requested: 1, send_success: 0, send_failed: 1, send_deferred: 0 } })],
       [
@@ -122,10 +122,9 @@ describe('DeliveryTaskList', () => {
       ],
     )
     expect(screen.getByText('原因见任务日志')).toBeTruthy()
-    expect(screen.getByText('查看原始错误')).toBeTruthy()
-    // 行内那句只写中文兜底，原串只在“查看原始错误”折叠里。
-    expect(screen.getByText('原因见任务日志').textContent).toBe('原因见任务日志')
-    expect(screen.getByText('查看原始错误').closest('details')?.textContent).toContain('ConnectionError: timeout after 30s')
+    // v68：原始错误串不再上界面——连“查看原始错误”折叠都没有。
+    expect(screen.queryByText('查看原始错误')).toBeNull()
+    expect(screen.queryByText('ConnectionError: timeout after 30s')).toBeNull()
   })
 
   it('a single completed task still shows until a newer task starts (v57 图7)', () => {
@@ -275,7 +274,7 @@ describe('DeliveryTaskList', () => {
     const { rerender } = renderList([buildTask({})], [], { showBrowser: false, onShowBrowserChange })
     const toggle = screen.getByRole('switch', { name: '显示浏览器' })
     expect(toggle.getAttribute('aria-checked')).toBe('false')
-    expect(screen.getByText('（默认隐藏，后台静默运行）')).toBeTruthy()
+    expect(screen.getByText('（静默模式，后台无窗口运行）')).toBeTruthy()
     fireEvent.click(toggle)
     expect(onShowBrowserChange).toHaveBeenCalledWith(true)
     rerender(
@@ -284,6 +283,6 @@ describe('DeliveryTaskList', () => {
       </MemoryRouter>,
     )
     expect(screen.getByRole('switch', { name: '显示浏览器' }).getAttribute('aria-checked')).toBe('true')
-    expect(screen.getByText('（正在显示，可以看过程）')).toBeTruthy()
+    expect(screen.getByText('（可见模式，可以看过程）')).toBeTruthy()
   })
 })

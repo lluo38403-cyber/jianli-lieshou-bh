@@ -38,7 +38,7 @@ class LaunchAppWindowTests(unittest.TestCase):
     @patch("os.name", "nt")
     @patch("bosshunter.app_window.find_app_browser", return_value="C:/Chrome/chrome.exe")
     @patch("bosshunter.app_window.subprocess.Popen")
-    @patch("bosshunter.browser.runtime.pick_chrome_debug_port", return_value=9222)
+    @patch("bosshunter.browser.runtime.pick_panel_debug_port", return_value=9233)
     @patch("bosshunter.browser.runtime._chrome_debug_version", return_value=None)
     @patch("bosshunter.browser.runtime._record_launched_browser")
     def test_launches_chrome_app_mode_without_console_window(self, record, _debug_version, _pick, popen, _find):
@@ -50,30 +50,31 @@ class LaunchAppWindowTests(unittest.TestCase):
         # 在 Linux 上建不出来；直接用 PosixPath。
         from pathlib import PosixPath
 
-        profile = PosixPath(profile_tmp.name) / "profile"
+        profile = PosixPath(profile_tmp.name) / "panel-profile"
 
-        with patch("bosshunter.browser.runtime.get_browser_profile_dir", return_value=profile):
+        with patch("bosshunter.browser.runtime.get_panel_profile_dir", return_value=profile):
             result = app_window.launch_app_window("http://127.0.0.1:8686")
 
         self.assertIs(result, proc)
         popen.assert_called_once()
         argv = popen.call_args.args[0]
-        # v27：--app 窗口与工作浏览器同一个实例——专用 profile + 调试端口。
+        # v68：面板跑自己的实例——专用 panel-profile + panel 端口，
+        # 与工作浏览器（browser-profile + chrome_ports）分开。
         self.assertEqual(argv, [
             "C:/Chrome/chrome.exe",
             "--lang=zh-CN",
             "--no-proxy-server",
             f"--user-data-dir={profile}",
-            "--remote-debugging-port=9222",
+            "--remote-debugging-port=9233",
             "--app=http://127.0.0.1:8686",
         ])
         flags = popen.call_args.kwargs.get("creationflags", 0)
         self.assertTrue(flags & 0x08000000, "CREATE_NO_WINDOW 必须在启动标志里")
         self.assertIs(app_window.get_app_window_process(), proc)
-        self.assertEqual(app_window.get_app_window_debug_port(), 9222)
+        self.assertEqual(app_window.get_app_window_debug_port(), 9233)
         self.assertEqual(app_window.get_app_window_url(), "http://127.0.0.1:8686")
-        # 这次新拉的实例：记进 launched-browser state，退出清理按它停 Chrome。
-        record.assert_called_once_with(proc, profile, 9222, "C:/Chrome/chrome.exe")
+        # 这次新拉的面板实例：记进 panel-browser state，退出清理按它停面板 Chrome。
+        record.assert_called_once_with(proc, profile, 9233, "C:/Chrome/chrome.exe", state_filename="panel-browser.json")
 
     @patch("bosshunter.app_window.find_app_browser", return_value=None)
     @patch("webbrowser.open")
@@ -227,13 +228,16 @@ class AppWindowLoginSharingTests(unittest.TestCase):
         app_window._APP_WINDOW_DEBUG_PORT = None
         app_window._APP_WINDOW_URL = None
 
-    def test_app_window_and_login_browser_share_one_instance(self):
-        # v27：主窗口与工作浏览器同一个实例——--app 窗口先拉起专用
-        # profile + 调试端口的实例并记下来，登录浏览器看到端口已在
-        # 监听就直接复用，不再拉第二个 Chrome（任务栏只有一个图标，
-        # 登录态也互通）。旧的“严格分离”契约已废弃。
+    def test_app_window_and_login_browser_use_separate_instances(self):
+        # v68：面板与工作浏览器是两个实例——面板用 panel-profile +
+        # panel 端口（9233），工作浏览器用 browser-profile + chrome
+        # 端口（9222）。v27 共用一个实例时，工作浏览器一静默就会把
+        # 面板窗口也藏掉，模式切换也无从重拉；拆开后各管各的，登录
+        # 态仍在工作浏览器的 profile 里，切换重拉不丢。
         profile_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(profile_tmp.cleanup)
+        panel_profile = Path(profile_tmp.name) / "panel-profile"
+        work_profile = Path(profile_tmp.name) / "profile"
         app_proc = Mock()
         login_proc = Mock()
         app_proc.poll.return_value = None
@@ -244,12 +248,15 @@ class AppWindowLoginSharingTests(unittest.TestCase):
             patch("subprocess.Popen", side_effect=[app_proc, login_proc]) as popen,
             patch("bosshunter.browser.runtime.time.sleep"),
             patch("bosshunter.browser.runtime._chrome_debug_version",
-                  side_effect=[None, None, None, None,
-                               {"webSocketDebuggerUrl": "ws://x"},
+                  side_effect=[None, None, None, None, None,
                                {"webSocketDebuggerUrl": "ws://x"}]),
             patch("bosshunter.browser.runtime._is_port_available", return_value=True),
+            patch("bosshunter.browser.diagnostics.resolve_browser_executable",
+                  return_value={"executable": "C:/Chrome/chrome.exe"}),
+            patch("bosshunter.browser.runtime.get_panel_profile_dir",
+                  return_value=panel_profile),
             patch("bosshunter.browser.runtime.get_browser_profile_dir",
-                  return_value=Path(profile_tmp.name) / "profile"),
+                  return_value=work_profile),
             patch("bosshunter.browser.runtime._record_launched_browser") as record,
         ):
             from bosshunter.browser.runtime import launch_debuggable_browser
@@ -257,15 +264,25 @@ class AppWindowLoginSharingTests(unittest.TestCase):
             app_window.launch_app_window("http://127.0.0.1:8686")
             self.assertTrue(launch_debuggable_browser(_config()))
 
-        # 登录浏览器没再拉进程：只拉了一次，就是 --app 窗口那个实例。
-        self.assertEqual(popen.call_count, 1)
+        # 两个实例各拉一次：面板先，工作浏览器后。
+        self.assertEqual(popen.call_count, 2)
         app_argv = popen.call_args_list[0].args[0]
         self.assertIn("--app=http://127.0.0.1:8686", app_argv)
-        self.assertIn("--remote-debugging-port=9222", app_argv)
-        self.assertIn(f"--user-data-dir={Path(profile_tmp.name) / 'profile'}", app_argv)
-        record.assert_called_once_with(
-            app_proc, Path(profile_tmp.name) / "profile", 9222, "C:/Chrome/chrome.exe")
-        # 关主窗口只 terminate 那个实例的句柄。
+        self.assertIn("--remote-debugging-port=9233", app_argv)
+        self.assertIn(f"--user-data-dir={panel_profile}", app_argv)
+        work_argv = popen.call_args_list[1].args[0]
+        self.assertIn("--remote-debugging-port=9222", work_argv)
+        self.assertIn(f"--user-data-dir={work_profile}", work_argv)
+        self.assertIn("--headless=new", work_argv)  # 默认静默
+        # 各记各的 state 文件：面板记 panel-browser.json，工作浏览器记 launched-browser.json。
+        self.assertEqual(record.call_count, 2)
+        panel_call = record.call_args_list[0]
+        self.assertEqual(panel_call.args[:4], (app_proc, panel_profile, 9233, "C:/Chrome/chrome.exe"))
+        self.assertEqual(panel_call.kwargs.get("state_filename"), "panel-browser.json")
+        work_call = record.call_args_list[1]
+        self.assertEqual(work_call.args[:4], (login_proc, work_profile, 9222, "C:/Chrome/chrome.exe"))
+        self.assertTrue(work_call.kwargs.get("headless"))
+        # 关主窗口只 terminate 面板实例的句柄，不碰工作浏览器。
         self.assertIs(app_window.get_app_window_process(), app_proc)
         app_window.close_app_window()
         app_proc.terminate.assert_called_once()
@@ -386,7 +403,7 @@ class LaunchSplashWindowTests(unittest.TestCase):
 
     @patch("bosshunter.app_window.find_app_browser", return_value="C:/Chrome/chrome.exe")
     @patch("bosshunter.app_window.subprocess.Popen")
-    @patch("bosshunter.browser.runtime.pick_chrome_debug_port", return_value=None)
+    @patch("bosshunter.browser.runtime.pick_panel_debug_port", return_value=None)
     def test_opens_splash_url_but_watches_panel_url(self, _pick, popen, _find):
         proc = Mock()
         popen.return_value = proc
